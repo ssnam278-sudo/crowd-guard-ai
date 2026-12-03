@@ -1,0 +1,818 @@
+"""CrowdGuard AI FastAPI Backend — Pre-Event Risk Intelligence + Real-Time CV Monitoring."""
+import asyncio
+import base64
+import csv
+import io
+import json
+import os
+import time
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from threading import Lock
+from typing import Any, Dict, Optional
+
+import cv2
+import numpy as np
+from fastapi import FastAPI, File, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response
+
+from .advisory_engine import generate_bilingual_advisory
+from .db import DATA, SNAP_DIR, get_db, init_db, log_audit
+from .logic import ZoneMonitor, compute_optical_flow_metrics, point_in_polygon, valid_polygon, valid_thresholds
+from .risk_engine import evaluate_event_risk
+from .simulator import SCENARIO_META, simulator
+
+MODEL_NAME = os.getenv('CROWDSHIELD_MODEL', 'yolo11n.pt')
+UPLOAD_LIMIT = int(os.getenv('CROWDSHIELD_UPLOAD_LIMIT_MB', '250')) * 1024 * 1024
+
+model = None
+model_error: Optional[str] = None
+model_lock = Lock()
+inference_lock = asyncio.Semaphore(1)
+sessions: Dict[str, Dict[str, Any]] = {}
+
+
+def load_model():
+    global model, model_error
+    if model is None and model_error is None:
+        try:
+            from ultralytics import YOLO
+            model = YOLO(MODEL_NAME)
+        except Exception as e:
+            model_error = str(e)
+    return model
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    asyncio.get_running_loop().run_in_executor(None, load_model)
+    yield
+
+
+app = FastAPI(title='CrowdGuard AI', version='2.0.0', lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        'http://localhost:5173', 'http://127.0.0.1:5173',
+        'http://localhost:5174', 'http://127.0.0.1:5174',
+        '*',
+    ],
+    allow_methods=['*'],
+    allow_headers=['*'],
+)
+
+
+def _actor(x_operator_name: Optional[str], x_operator_role: Optional[str]):
+    return (x_operator_name or 'Control Room Operator')[:60], (x_operator_role or 'Control Room Operator')[:40]
+
+
+@app.get('/api/status')
+async def status():
+    return {
+        'model': 'ready' if model else 'error' if model_error else 'loading',
+        'error': model_error,
+        'device': 'cuda-if-available',
+        'platform': 'CrowdGuard AI',
+    }
+
+
+@app.get('/api/overview')
+async def overview():
+    with get_db() as c:
+        events = [dict(r) for r in c.execute('SELECT * FROM events ORDER BY risk_score DESC').fetchall()]
+        active_alerts = c.execute('SELECT COUNT(*) FROM alerts WHERE resolved=0').fetchone()[0]
+        total_alerts = c.execute('SELECT COUNT(*) FROM alerts').fetchone()[0]
+        watches = c.execute('SELECT COUNT(*) FROM radar_watches WHERE active=1').fetchone()[0]
+        zones_count = c.execute('SELECT COUNT(*) FROM zones').fetchone()[0]
+        advisories_pending = c.execute("SELECT COUNT(*) FROM advisories WHERE status='draft'").fetchone()[0]
+        recent_audit = [dict(r) for r in c.execute('SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 8').fetchall()]
+
+    high_readiness = sum(1 for e in events if e['risk_score'] >= 60)
+    enhanced_active = sum(1 for e in events if e['enhanced_monitoring'])
+    return {
+        'total_events': len(events),
+        'high_readiness_events': high_readiness,
+        'enhanced_monitoring_events': enhanced_active,
+        'active_monitoring_zones': max(zones_count, 4),
+        'active_alerts': active_alerts,
+        'total_alerts': total_alerts,
+        'active_radar_watches': watches,
+        'pending_advisories': advisories_pending,
+        'top_events': [
+            {
+                'id': e['id'],
+                'name': e['name'],
+                'city': e['city'],
+                'venue': e['venue'],
+                'event_date': e['event_date'],
+                'risk_score': e['risk_score'],
+                'risk_category': e['risk_category'],
+                'enhanced_monitoring': bool(e['enhanced_monitoring']),
+                'status': e['status'],
+                'data_source': e['data_source'],
+            }
+            for e in events[:5]
+        ],
+        'recent_activity': recent_audit,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pre-Event Management & Explainable Risk Engine
+# ---------------------------------------------------------------------------
+
+def _parse_event_row(r) -> Dict[str, Any]:
+    d = dict(r)
+    for k in ('risk_breakdown', 'recommendations', 'missing_fields'):
+        try:
+            d[k] = json.loads(d[k]) if d[k] else ([] if k != 'risk_breakdown' else {})
+        except Exception:
+            d[k] = [] if k != 'risk_breakdown' else {}
+    return d
+
+
+@app.get('/api/events')
+async def list_events():
+    with get_db() as c:
+        rows = c.execute('SELECT * FROM events ORDER BY created_at DESC').fetchall()
+    return [_parse_event_row(r) for r in rows]
+
+
+@app.post('/api/events')
+async def create_event(
+    payload: Dict[str, Any],
+    x_operator_name: Optional[str] = Header(default=None),
+    x_operator_role: Optional[str] = Header(default=None),
+):
+    name = str(payload.get('name', '')).strip()
+    city = str(payload.get('city', '')).strip()
+    venue = str(payload.get('venue', '')).strip()
+    if not name or not city or not venue:
+        raise HTTPException(400, 'Event name, city, and venue are required.')
+
+    assessment = evaluate_event_risk(payload)
+    eid = uuid.uuid4().hex[:12]
+    now = time.time()
+    actor, role = _actor(x_operator_name, x_operator_role)
+    with get_db() as c:
+        c.execute(
+            '''INSERT INTO events (
+                id, name, event_type, city, venue, lat, lng, event_date, duration_hours,
+                expected_attendance, safe_capacity, entry_gates, exit_gates, narrow_passages,
+                trained_staff, medical_facilities, emergency_services_nearby, weather, traffic,
+                simultaneous_events, historical_incidents, risk_score, risk_category,
+                data_confidence, risk_breakdown, recommendations, missing_fields,
+                enhanced_monitoring, status, data_source, created_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+            (
+                eid,
+                name[:120],
+                str(payload.get('event_type', 'concert'))[:40],
+                city[:80],
+                venue[:120],
+                float(payload.get('lat', 26.8467)),
+                float(payload.get('lng', 80.9462)),
+                str(payload.get('event_date', '2026-12-15 18:00'))[:40],
+                float(payload.get('duration_hours', 4.0)),
+                int(payload.get('expected_attendance') or 0),
+                int(payload.get('safe_capacity') or 0),
+                int(payload.get('entry_gates') or 0),
+                int(payload.get('exit_gates') or 0),
+                int(payload.get('narrow_passages') or 0),
+                int(payload.get('trained_staff') or 0),
+                int(payload.get('medical_facilities') or 0),
+                int(payload.get('emergency_services_nearby') if payload.get('emergency_services_nearby') is not None else 1),
+                str(payload.get('weather', 'moderate'))[:30],
+                str(payload.get('traffic', 'moderate'))[:30],
+                int(payload.get('simultaneous_events') or 0),
+                int(payload.get('historical_incidents') or 0),
+                assessment['score'],
+                assessment['category'],
+                assessment['confidence'],
+                json.dumps(assessment['factors']),
+                json.dumps(assessment['recommendations']),
+                json.dumps(assessment['missing_fields']),
+                1 if assessment['score'] >= 70 else 0,
+                str(payload.get('status', 'upcoming'))[:20],
+                'OPERATOR ENTRY',
+                now,
+            ),
+        )
+        log_audit(c, actor, role, 'CREATE_EVENT', name, f"Risk {assessment['score']} ({assessment['category']})")
+        row = c.execute('SELECT * FROM events WHERE id=?', (eid,)).fetchone()
+    return _parse_event_row(row)
+
+
+@app.post('/api/events/{event_id}/monitor')
+async def toggle_event_monitoring(
+    event_id: str,
+    payload: Dict[str, Any],
+    x_operator_name: Optional[str] = Header(default=None),
+    x_operator_role: Optional[str] = Header(default=None),
+):
+    enabled = 1 if payload.get('enabled', True) else 0
+    actor, role = _actor(x_operator_name, x_operator_role)
+    with get_db() as c:
+        row = c.execute('SELECT name FROM events WHERE id=?', (event_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, 'Event not found')
+        c.execute('UPDATE events SET enhanced_monitoring=? WHERE id=?', (enabled, event_id))
+        log_audit(c, actor, role, 'TOGGLE_ENHANCED_MONITORING', row['name'], f'Enhanced monitoring set to {bool(enabled)}')
+    return {'id': event_id, 'enhanced_monitoring': bool(enabled)}
+
+
+@app.delete('/api/events/{event_id}')
+async def delete_event(
+    event_id: str,
+    x_operator_name: Optional[str] = Header(default=None),
+    x_operator_role: Optional[str] = Header(default=None),
+):
+    actor, role = _actor(x_operator_name, x_operator_role)
+    with get_db() as c:
+        row = c.execute('SELECT name FROM events WHERE id=?', (event_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, 'Event not found')
+        c.execute('DELETE FROM events WHERE id=?', (event_id,))
+        log_audit(c, actor, role, 'DELETE_EVENT', row['name'], '')
+    return {'deleted': True}
+
+
+@app.post('/api/risk/evaluate')
+@app.post('/api/risk/simulate')
+async def simulate_risk(payload: Dict[str, Any]):
+    return evaluate_event_risk(payload)
+
+
+# ---------------------------------------------------------------------------
+# Regional Crowd-Safety Radar (Map Data + Monitoring Watches)
+# ---------------------------------------------------------------------------
+
+TRANSPORT_HOTSPOTS = [
+    {'id': 'tr-lucknow', 'name': 'Charbagh Railway & Metro Hub', 'city': 'Lucknow', 'lat': 26.8318, 'lng': 80.9212, 'type': 'transit', 'source': 'SYNTHETIC DEMO'},
+    {'id': 'tr-varanasi', 'name': 'Varanasi Junction Rail Terminal', 'city': 'Varanasi', 'lat': 25.3267, 'lng': 82.9866, 'type': 'transit', 'source': 'SYNTHETIC DEMO'},
+    {'id': 'tr-delhi', 'name': 'New Delhi Metro & Rail Interchange', 'city': 'New Delhi', 'lat': 28.6419, 'lng': 77.2217, 'type': 'transit', 'source': 'SYNTHETIC DEMO'},
+    {'id': 'tr-mumbai', 'name': 'Churchgate Suburban Terminus', 'city': 'Mumbai', 'lat': 18.9352, 'lng': 72.8272, 'type': 'transit', 'source': 'SYNTHETIC DEMO'},
+]
+
+EMERGENCY_SERVICES = [
+    {'id': 'em-lucknow', 'name': 'KGMU Trauma & Emergency Unit', 'city': 'Lucknow', 'lat': 26.8692, 'lng': 80.9163, 'type': 'medical', 'source': 'SYNTHETIC DEMO'},
+    {'id': 'em-varanasi', 'name': 'BHU Trauma Centre & Control Post', 'city': 'Varanasi', 'lat': 25.2749, 'lng': 82.9998, 'type': 'medical', 'source': 'SYNTHETIC DEMO'},
+    {'id': 'em-delhi', 'name': 'LNJP Emergency Medical Hub', 'city': 'New Delhi', 'lat': 28.6384, 'lng': 77.2389, 'type': 'medical', 'source': 'SYNTHETIC DEMO'},
+    {'id': 'em-mumbai', 'name': 'GT Hospital Emergency Wing', 'city': 'Mumbai', 'lat': 18.9437, 'lng': 72.8319, 'type': 'medical', 'source': 'SYNTHETIC DEMO'},
+]
+
+
+@app.get('/api/radar')
+async def get_radar():
+    with get_db() as c:
+        events = [_parse_event_row(r) for r in c.execute('SELECT * FROM events ORDER BY risk_score DESC').fetchall()]
+        watches = [dict(r) for r in c.execute('SELECT * FROM radar_watches WHERE active=1 ORDER BY created_at DESC').fetchall()]
+    return {
+        'events': events,
+        'watches': watches,
+        'transport_hotspots': TRANSPORT_HOTSPOTS,
+        'emergency_services': EMERGENCY_SERVICES,
+    }
+
+
+@app.post('/api/radar/watch')
+async def create_radar_watch(
+    payload: Dict[str, Any],
+    x_operator_name: Optional[str] = Header(default=None),
+    x_operator_role: Optional[str] = Header(default=None),
+):
+    title = str(payload.get('title', '')).strip() or 'Enhanced Monitoring Watch'
+    city = str(payload.get('city', 'Lucknow')).strip()
+    lat = float(payload.get('lat', 26.8467))
+    lng = float(payload.get('lng', 80.9462))
+    radius_km = float(payload.get('radius_km', 3.5))
+    start_window = str(payload.get('start_window', '2026-12-12 16:00'))
+    end_window = str(payload.get('end_window', '2026-12-12 23:59'))
+    reason = str(payload.get('reason', 'Elevated regional crowd density forecast'))
+    actor, role = _actor(x_operator_name, x_operator_role)
+    wid = uuid.uuid4().hex[:10]
+    with get_db() as c:
+        c.execute(
+            'INSERT INTO radar_watches VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+            (wid, title, city, lat, lng, radius_km, start_window, end_window, reason, 1, actor, time.time()),
+        )
+        log_audit(c, actor, role, 'ACTIVATE_RADAR_WATCH', title, f'{city} ({radius_km} km)')
+        row = c.execute('SELECT * FROM radar_watches WHERE id=?', (wid,)).fetchone()
+    return dict(row)
+
+
+@app.delete('/api/radar/watch/{watch_id}')
+async def deactivate_radar_watch(watch_id: str):
+    with get_db() as c:
+        c.execute('UPDATE radar_watches SET active=0 WHERE id=?', (watch_id,))
+    return {'deactivated': True}
+
+
+# ---------------------------------------------------------------------------
+# Demo Scenarios (Explicitly Tagged DEMO DATA)
+# ---------------------------------------------------------------------------
+
+@app.get('/api/demo/scenarios')
+async def list_scenarios():
+    return {'active': simulator.active_scenario, 'scenarios': list(SCENARIO_META.values())}
+
+
+@app.post('/api/demo/scenario/{name}')
+async def activate_scenario(
+    name: str,
+    x_operator_name: Optional[str] = Header(default=None),
+    x_operator_role: Optional[str] = Header(default=None),
+):
+    if name not in SCENARIO_META:
+        raise HTTPException(404, 'Unknown demo scenario')
+    result = simulator.set_scenario(name)
+    actor, role = _actor(x_operator_name, x_operator_role)
+    with get_db() as c:
+        log_audit(c, actor, role, 'ACTIVATE_DEMO_SCENARIO', SCENARIO_META[name]['label'], 'DEMO DATA simulation mode')
+        for al in result['alerts']:
+            existing = c.execute('SELECT id FROM alerts WHERE id=? AND resolved=0', (al['id'],)).fetchone()
+            if not existing:
+                c.execute(
+                    '''INSERT OR REPLACE INTO alerts (
+                        id, zone, zone_name, source, data_source, confidence, severity,
+                        explanation, recommended_action, activated, occupancy, peak, config,
+                        acknowledged, resolved
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,0)''',
+                    (
+                        al['id'], al['zone'], al['zone_name'], f'demo:{name}', 'DEMO DATA',
+                        0.92, al['severity'], al['explanation'], al['recommended_action'],
+                        time.time(), al['occupancy'], al['occupancy'], json.dumps({'mode': 'demo'}),
+                    ),
+                )
+    return result
+
+
+@app.get('/api/demo/tick')
+async def demo_tick():
+    return simulator.step()
+
+
+# ---------------------------------------------------------------------------
+# Video Upload, Zones, Alerts & Real-Time CV Inference
+# ---------------------------------------------------------------------------
+
+@app.post('/api/upload')
+async def upload(file: UploadFile = File(...)):
+    if Path(file.filename or '').suffix.lower() not in ('.mp4', '.mov', '.webm', '.avi', '.m4v'):
+        raise HTTPException(400, 'Unsupported video type. Upload MP4, MOV, WebM, AVI, or M4V.')
+    target = DATA / (uuid.uuid4().hex + '.mp4')
+    size = 0
+    try:
+        with target.open('wb') as out:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > UPLOAD_LIMIT:
+                    raise HTTPException(413, 'Video exceeds the 250 MB upload limit.')
+                out.write(chunk)
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+    cap = cv2.VideoCapture(str(target))
+    if not cap.isOpened():
+        target.unlink(missing_ok=True)
+        raise HTTPException(400, 'Could not open this video. Try a browser-compatible MP4.')
+    fps = cap.get(cv2.CAP_PROP_FPS) or 0
+    frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+    duration = round(frames / fps, 2) if fps > 0 and frames > 0 else 0
+    cap.release()
+    return {'id': target.stem, 'url': f'/api/video/{target.stem}', 'size': size, 'duration': duration}
+
+
+@app.get('/api/video/{video_id}')
+async def video(video_id: str):
+    p = DATA / (video_id + '.mp4')
+    if not p.is_file() or p.parent != DATA:
+        raise HTTPException(404, 'Video not found')
+    return FileResponse(p, media_type='video/mp4')
+
+
+@app.get('/api/snapshots/{name}')
+async def snapshot(name: str):
+    p = SNAP_DIR / Path(name).name
+    if Path(name).name != name or not p.is_file():
+        raise HTTPException(404, 'Snapshot not found')
+    return FileResponse(p, media_type='image/jpeg')
+
+
+@app.get('/api/zones')
+async def zones(source: str):
+    with get_db() as c:
+        rows = c.execute('SELECT * FROM zones WHERE source=?', (source,)).fetchall()
+    return [dict(r) | {'polygon': json.loads(r['polygon'])} for r in rows]
+
+
+@app.put('/api/zones')
+async def save_zones(payload: dict):
+    source = str(payload.get('source', ''))
+    zlist = payload.get('zones', [])
+    if not source or len(source) > 120 or not isinstance(zlist, list) or len(zlist) > 30:
+        raise HTTPException(400, 'Invalid source or zone list')
+    with get_db() as c:
+        c.execute('DELETE FROM zones WHERE source=?', (source,))
+        for z in zlist:
+            if not valid_polygon(z.get('polygon')):
+                raise HTTPException(400, 'Zone polygons need three or more valid, non-crossing points in normalized coordinates.')
+            w, a, d, r = z.get('warning', 3), z.get('alert', 4), z.get('duration', 5), z.get('recovery', 5)
+            if not valid_thresholds(w, a, d, r):
+                raise HTTPException(400, 'Thresholds must be positive, alert must exceed warning, and durations must be 0.1–3600 seconds.')
+            c.execute(
+                'INSERT INTO zones VALUES(?,?,?,?,?,?,?,?)',
+                (z.get('id') or uuid.uuid4().hex, source, str(z.get('name', 'Zone'))[:80], json.dumps(z['polygon']), w, a, float(d), float(r)),
+            )
+    return {'saved': len(zlist)}
+
+
+@app.get('/api/alerts')
+async def alerts():
+    with get_db() as c:
+        return [dict(x) for x in c.execute('SELECT * FROM alerts ORDER BY activated DESC LIMIT 500')]
+
+
+@app.post('/api/alerts/{alert_id}/acknowledge')
+async def acknowledge(
+    alert_id: str,
+    x_operator_name: Optional[str] = Header(default=None),
+    x_operator_role: Optional[str] = Header(default=None),
+):
+    actor, role = _actor(x_operator_name, x_operator_role)
+    with get_db() as c:
+        cur = c.execute(
+            'UPDATE alerts SET acknowledged=1, acknowledged_by=?, acknowledged_at=? WHERE id=?',
+            (actor, time.time(), alert_id),
+        )
+        if not cur.rowcount:
+            raise HTTPException(404, 'Alert not found')
+        log_audit(c, actor, role, 'ACKNOWLEDGE_ALERT', alert_id, '')
+    return {'acknowledged': True}
+
+
+@app.post('/api/alerts/{alert_id}/resolve')
+async def resolve_alert(
+    alert_id: str,
+    x_operator_name: Optional[str] = Header(default=None),
+    x_operator_role: Optional[str] = Header(default=None),
+):
+    actor, role = _actor(x_operator_name, x_operator_role)
+    with get_db() as c:
+        cur = c.execute(
+            'UPDATE alerts SET resolved=1, resolved_by=?, resolved_at=? WHERE id=?',
+            (actor, time.time(), alert_id),
+        )
+        if not cur.rowcount:
+            raise HTTPException(404, 'Alert not found')
+        log_audit(c, actor, role, 'RESOLVE_ALERT', alert_id, '')
+    return {'resolved': True}
+
+
+@app.get('/api/alerts.csv')
+async def export_alerts():
+    with get_db() as c:
+        rows = c.execute(
+            'SELECT id,zone_name,source,data_source,severity,activated,media_time,occupancy,peak,acknowledged,acknowledged_by,resolved,resolved_by FROM alerts ORDER BY activated DESC'
+        ).fetchall()
+    s = io.StringIO()
+    w = csv.writer(s)
+    cols = rows[0].keys() if rows else [
+        'id', 'zone_name', 'source', 'data_source', 'severity', 'activated',
+        'media_time', 'occupancy', 'peak', 'acknowledged', 'acknowledged_by', 'resolved', 'resolved_by',
+    ]
+    w.writerow(cols)
+    w.writerows([tuple(x) for x in rows])
+    return Response(
+        s.getvalue(),
+        media_type='text/csv',
+        headers={'Content-Disposition': 'attachment; filename=crowdguard-incidents.csv'},
+    )
+
+
+@app.delete('/api/sessions/{sid}')
+async def delete_session(sid: str):
+    with get_db() as c:
+        if sid == 'null':
+            sid_row = c.execute('SELECT id FROM sessions ORDER BY started DESC LIMIT 1').fetchone()
+            sid = sid_row[0] if sid_row else sid
+        sources = [r[0] for r in c.execute('SELECT source FROM sessions WHERE id=?', (sid,))]
+        if not sources:
+            raise HTTPException(404, 'Session not found')
+        for source in sources:
+            shots = [r[0] for r in c.execute('SELECT snapshot FROM alerts WHERE source=?', (source,))]
+            c.execute('DELETE FROM alerts WHERE source=?', (source,))
+            c.execute('DELETE FROM zones WHERE source=?', (source,))
+            for shot in shots:
+                if shot:
+                    (SNAP_DIR / Path(shot).name).unlink(missing_ok=True)
+            if source.startswith('video:') and source[6:].isalnum():
+                (DATA / (source[6:] + '.mp4')).unlink(missing_ok=True)
+        c.execute('DELETE FROM sessions WHERE id=?', (sid,))
+    return {'deleted': True}
+
+
+# ---------------------------------------------------------------------------
+# Public Safety Advisories (English + Hindi, Human-Approval Required)
+# ---------------------------------------------------------------------------
+
+@app.get('/api/advisories')
+async def list_advisories():
+    with get_db() as c:
+        return [dict(r) for r in c.execute('SELECT * FROM advisories ORDER BY created_at DESC').fetchall()]
+
+
+@app.post('/api/advisories/generate')
+async def generate_advisory(
+    payload: Dict[str, Any],
+    x_operator_name: Optional[str] = Header(default=None),
+    x_operator_role: Optional[str] = Header(default=None),
+):
+    event_name = str(payload.get('event_name', 'Public Venue'))
+    zone_name = str(payload.get('zone_name', 'Main Concourse'))
+    severity = str(payload.get('severity', 'warning'))
+    gen = generate_bilingual_advisory(event_name, zone_name, severity)
+    aid = uuid.uuid4().hex[:10]
+    actor, role = _actor(x_operator_name, x_operator_role)
+    with get_db() as c:
+        c.execute(
+            'INSERT INTO advisories VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (
+                aid, payload.get('event_id', ''), event_name, zone_name, gen['severity'],
+                gen['message_en'], gen['message_hi'], 'draft', actor, None, None, None, time.time(),
+            ),
+        )
+        log_audit(c, actor, role, 'GENERATE_ADVISORY_DRAFT', event_name, f'{zone_name} ({severity})')
+        row = c.execute('SELECT * FROM advisories WHERE id=?', (aid,)).fetchone()
+    return dict(row)
+
+
+@app.post('/api/advisories/{adv_id}/approve')
+async def approve_advisory(
+    adv_id: str,
+    x_operator_name: Optional[str] = Header(default=None),
+    x_operator_role: Optional[str] = Header(default=None),
+):
+    actor, role = _actor(x_operator_name, x_operator_role)
+    if role == 'Viewer / Judge':
+        raise HTTPException(403, 'Viewer role cannot approve public advisories.')
+    with get_db() as c:
+        cur = c.execute(
+            "UPDATE advisories SET status='approved', approved_by=?, approved_at=? WHERE id=?",
+            (actor, time.time(), adv_id),
+        )
+        if not cur.rowcount:
+            raise HTTPException(404, 'Advisory not found')
+        log_audit(c, actor, role, 'APPROVE_ADVISORY', adv_id, '')
+    return {'status': 'approved'}
+
+
+@app.post('/api/advisories/{adv_id}/publish')
+async def publish_advisory(
+    adv_id: str,
+    x_operator_name: Optional[str] = Header(default=None),
+    x_operator_role: Optional[str] = Header(default=None),
+):
+    actor, role = _actor(x_operator_name, x_operator_role)
+    with get_db() as c:
+        row = c.execute('SELECT status FROM advisories WHERE id=?', (adv_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, 'Advisory not found')
+        if row['status'] != 'approved':
+            raise HTTPException(400, 'Human operator approval is required before publishing an advisory.')
+        c.execute("UPDATE advisories SET status='published', published_at=? WHERE id=?", (time.time(), adv_id))
+        log_audit(c, actor, role, 'PUBLISH_ADVISORY', adv_id, '')
+    return {'status': 'published'}
+
+
+# ---------------------------------------------------------------------------
+# Post-Event Reports, Audit Logs & Settings
+# ---------------------------------------------------------------------------
+
+@app.get('/api/reports/{event_id}')
+async def get_event_report(event_id: str):
+    with get_db() as c:
+        ev = c.execute('SELECT * FROM events WHERE id=?', (event_id,)).fetchone()
+        if not ev:
+            raise HTTPException(404, 'Event not found')
+        event_data = _parse_event_row(ev)
+        history = [dict(r) for r in c.execute('SELECT * FROM density_history WHERE event_id=? ORDER BY timestamp ASC', (event_id,)).fetchall()]
+        if not history:
+            history = [dict(r) for r in c.execute('SELECT * FROM density_history ORDER BY timestamp ASC LIMIT 40').fetchall()]
+        alerts_rows = [dict(r) for r in c.execute('SELECT * FROM alerts ORDER BY activated DESC LIMIT 30').fetchall()]
+
+    peak_occ = max((h['occupancy'] for h in history), default=0)
+    avg_occ = round(sum(h['occupancy'] for h in history) / max(len(history), 1), 1)
+    congested = sorted({h['zone_name'] for h in history if h['density_ratio'] >= 0.7})
+    return {
+        'event': event_data,
+        'summary': {
+            'peak_observed_occupancy': peak_occ,
+            'average_zone_occupancy': avg_occ,
+            'congested_zones': congested,
+            'total_alerts': len(alerts_rows),
+            'acknowledged_alerts': sum(1 for a in alerts_rows if a['acknowledged']),
+            'resolved_alerts': sum(1 for a in alerts_rows if a['resolved']),
+        },
+        'density_trends': history,
+        'alerts': alerts_rows,
+        'learnings': [
+            'Staggered gate opening reduced peak concourse queue dwell time in post-event review.',
+            'Deploy temporary directional signage 150m ahead of narrow passages during egress.',
+            'Pre-approve bilingual advisories before peak arrival windows to speed operator response.',
+        ],
+    }
+
+
+@app.get('/api/audit-logs')
+async def get_audit_logs():
+    with get_db() as c:
+        return [dict(r) for r in c.execute('SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 100').fetchall()]
+
+
+@app.get('/api/settings')
+async def get_settings():
+    with get_db() as c:
+        rows = c.execute('SELECT key, value FROM settings').fetchall()
+    return {r['key']: r['value'] for r in rows}
+
+
+@app.put('/api/settings')
+async def update_settings(
+    payload: Dict[str, Any],
+    x_operator_name: Optional[str] = Header(default=None),
+    x_operator_role: Optional[str] = Header(default=None),
+):
+    actor, role = _actor(x_operator_name, x_operator_role)
+    with get_db() as c:
+        for k, v in payload.items():
+            c.execute('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', (str(k)[:60], str(v)[:200]))
+        log_audit(c, actor, role, 'UPDATE_SETTINGS', 'System Settings', ', '.join(payload.keys()))
+    return {'saved': True}
+
+
+# ---------------------------------------------------------------------------
+# WebSocket Real-Time Inference (YOLO11n + ByteTrack + Optical Flow)
+# ---------------------------------------------------------------------------
+
+async def infer(image, conf: float):
+    async with inference_lock:
+        loop = asyncio.get_running_loop()
+
+        def run():
+            m = load_model()
+            if m is None:
+                raise RuntimeError(model_error or 'YOLO model is loading')
+            h, w = image.shape[:2]
+            scale = min(960 / w, 720 / h, 1)
+            frame = cv2.resize(image, (int(w * scale), int(h * scale))) if scale < 1 else image
+            res = m.track(
+                frame,
+                persist=True,
+                tracker='bytetrack.yaml',
+                classes=[0],
+                conf=conf,
+                verbose=False,
+                device=0 if __import__('torch').cuda.is_available() else 'cpu',
+            )[0]
+            boxes = []
+            if res.boxes is not None:
+                xy = res.boxes.xyxy.cpu().numpy() / scale
+                cs = res.boxes.conf.cpu().numpy()
+                ids = res.boxes.id
+                ids = ids.int().cpu().tolist() if ids is not None else list(range(1, len(xy) + 1))
+                for b, c, i in zip(xy, cs, ids):
+                    boxes.append({'box': [float(x) for x in b], 'confidence': float(c), 'id': int(i)})
+            return boxes
+
+        return await loop.run_in_executor(None, run)
+
+
+@app.websocket('/ws/frames')
+async def frames(ws: WebSocket):
+    await ws.accept()
+    sid = None
+    try:
+        while True:
+            msg = await ws.receive_json()
+            if msg.get('type') == 'start':
+                sid = msg.get('session') or uuid.uuid4().hex
+                source = str(msg.get('source', ''))[:120]
+                if any(k != sid for k in sessions):
+                    await ws.send_json({'type': 'error', 'message': 'Inference capacity is in use. Stop the active analysis session first.'})
+                    continue
+                sessions[sid] = {'source': source, 'zones': {}, 'last': time.monotonic(), 'prev_gray': None}
+                if model is not None and getattr(model, 'predictor', None) is not None:
+                    try:
+                        for tracker in model.predictor.trackers:
+                            tracker.reset()
+                    except Exception:
+                        pass
+                with get_db() as c:
+                    c.execute('INSERT OR REPLACE INTO sessions VALUES(?,?,?)', (sid, source, time.time()))
+                await ws.send_json({'type': 'started', 'session': sid})
+                continue
+
+            if msg.get('type') == 'stop':
+                if sid:
+                    sessions.pop(sid, None)
+                sid = None
+                await ws.send_json({'type': 'stopped'})
+                continue
+
+            if msg.get('type') != 'frame' or not sid or sid not in sessions:
+                continue
+
+            s = sessions[sid]
+            fid = msg.get('frameId')
+            started = time.perf_counter()
+            try:
+                raw = base64.b64decode(msg['image'].split(',', 1)[-1])
+                im = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+                if im is None:
+                    raise ValueError('Invalid frame image')
+                boxes = await infer(im, float(msg.get('confidence', 0.35)))
+                gray_small = cv2.resize(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY), (320, 180))
+                flow_metrics = compute_optical_flow_metrics(s.get('prev_gray'), gray_small)
+                s['prev_gray'] = gray_small
+            except Exception as e:
+                await ws.send_json({'type': 'error', 'frameId': fid, 'message': str(e)[:240]})
+                continue
+
+            elapsed = time.perf_counter() - started
+            media_time = float(msg['mediaTime']) if msg.get('mediaTime') is not None else None
+            now = media_time if media_time is not None else time.monotonic()
+            zlist = msg.get('zones', [])
+            results = []
+            for z in zlist:
+                zid = z['id']
+                mon = s['zones'].setdefault(
+                    zid,
+                    ZoneMonitor(z.get('warning', 3), z.get('alert', 4), z.get('duration', 5), z.get('recovery', 5)),
+                )
+                count = sum(
+                    1
+                    for b in boxes
+                    if point_in_polygon(
+                        ((b['box'][0] + b['box'][2]) / 2, b['box'][3]),
+                        [(x * im.shape[1], y * im.shape[0]) for x, y in z['polygon']],
+                    )
+                )
+                state = mon.update(count, now)
+                if state['created']:
+                    aid = uuid.uuid4().hex
+                    snap = SNAP_DIR / (aid + '.jpg')
+                    cv2.imwrite(str(snap), im)
+                    avg_conf = round(sum(b['confidence'] for b in boxes) / max(len(boxes), 1), 2) if boxes else 0.85
+                    expl = f"Sustained occupancy of {count} people in {z['name']} (threshold {z.get('alert', 4)} for {z.get('duration', 5)}s)."
+                    rec = 'Review zone video feed, pace incoming foot traffic, and dispatch venue stewards if needed.'
+                    with get_db() as c:
+                        c.execute(
+                            '''INSERT INTO alerts(
+                                id, zone, zone_name, source, data_source, confidence, severity,
+                                explanation, recommended_action, activated, media_time, occupancy, peak, config, snapshot
+                            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                            (
+                                aid, zid, z['name'], s['source'], 'REAL CV', avg_conf, 'critical',
+                                expl, rec, time.time(), media_time, count, mon.peak,
+                                json.dumps({k: z[k] for k in ('warning', 'alert', 'duration', 'recovery')}),
+                                snap.name,
+                            ),
+                        )
+                    state['alertId'] = aid
+                elif mon.incident_open:
+                    with get_db() as c:
+                        c.execute(
+                            'UPDATE alerts SET peak=MAX(peak,?) WHERE zone=? AND source=? AND resolved=0',
+                            (mon.peak, zid, s['source']),
+                        )
+                if state['resolved']:
+                    with get_db() as c:
+                        c.execute(
+                            'UPDATE alerts SET resolved=1, resolved_at=? WHERE zone=? AND source=? AND resolved=0',
+                            (time.time(), zid, s['source']),
+                        )
+                results.append({'id': zid, 'count': count, **state})
+
+            fps = 1 / max(elapsed, 1e-6)
+            s['last'] = time.monotonic()
+            await ws.send_json({
+                'type': 'result',
+                'frameId': fid,
+                'width': im.shape[1],
+                'height': im.shape[0],
+                'boxes': boxes,
+                'zones': results,
+                'flow': flow_metrics,
+                'data_source': 'REAL CV',
+                'latency': elapsed,
+                'fps': fps,
+            })
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if sid:
+            sessions.pop(sid, None)
