@@ -23,11 +23,13 @@ export default function WhatIfSimulator() {
   useEffect(() => {
     apiFetch<CrowdEvent[]>('/events').then((evs) => {
       setEvents(evs);
-      if (evs[0]) selectBase(evs[0]);
+      const selected = evs.find((event) => event.id === localStorage.getItem('crowdguard.selectedEventId')) || evs[0];
+      if (selected) selectBase(selected);
     });
   }, []);
 
   const selectBase = (ev: CrowdEvent) => {
+    localStorage.setItem('crowdguard.selectedEventId', ev.id);
     setBaseEvent(ev);
     setSimParams({
       expected_attendance: ev.expected_attendance,
@@ -50,6 +52,7 @@ export default function WhatIfSimulator() {
   }, [simParams]);
 
   const delta = baseEvent && simResult ? Number((simResult.score - baseEvent.risk_score).toFixed(1)) : 0;
+  const changedInputs = Object.entries(simParams).filter(([key, value]) => baseEvent && baseEvent[key as keyof CrowdEvent] !== value);
 
   const chartData = (simResult?.factors || []).map((f, i) => ({
     name: f.label.split(' ')[0],
@@ -188,7 +191,7 @@ export default function WhatIfSimulator() {
               <div className="text-[11px] text-slate-400">{baseEvent?.risk_category}</div>
             </div>
             <div className="rounded-xl border border-cyan-500/40 bg-[#0d1925] p-4">
-              <div className="text-xs text-cyan-300">Simulated Risk</div>
+              <div className="text-xs text-cyan-300">Planning estimate</div>
               <div className="text-2xl font-mono font-bold text-white mt-1">{simResult?.score ?? '—'}/100</div>
               <div className="text-[11px] text-cyan-200">{simResult?.category}</div>
             </div>
@@ -200,6 +203,11 @@ export default function WhatIfSimulator() {
               </div>
               <div className="text-[11px] text-slate-400">{delta <= 0 ? 'Readiness improved' : 'Risk increased'}</div>
             </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-800 bg-[#0d1925] p-4 text-xs text-slate-300">
+            {changedInputs.length ? `Changed inputs: ${changedInputs.map(([key, value]) => `${key.replace(/_/g, ' ')} → ${value}`).join('; ')}` : 'Change a supported input to compare it with the selected event baseline.'}
+            <div className="text-slate-400 mt-2">The score is a planning heuristic. It is separate from live observations and does not measure stampede probability.</div>
           </div>
 
           <div className="rounded-xl border border-slate-800 bg-[#0d1925] p-5">

@@ -18,7 +18,8 @@ import {
 } from 'lucide-react';
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { apiFetch } from '../api';
-import { AlertItem, Box, DemoTick, Zone } from '../types';
+import { AlertItem, Box, CrowdEvent, DemoTick, Zone } from '../types';
+import { alarm } from '../alarm';
 
 interface Props {
   activeScenario: 'normal' | 'rising' | 'critical';
@@ -34,13 +35,21 @@ interface AnalyzedFrame {
 
 export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario }: Props) {
   const [mode, setMode] = useState<'simulation' | 'cv' | 'rtsp'>('simulation');
+  const [events, setEvents] = useState<CrowdEvent[]>([]);
+  const [selectedEventId, setSelectedEventId] = useState('');
+  const [telegramReady, setTelegramReady] = useState(false);
   const [demoTick, setDemoTick] = useState<DemoTick | null>(null);
   const [demoChart, setDemoChart] = useState<Array<{ t: string; count: number }>>([]);
 
   // Real CV state (Webcam + Uploaded Video)
   const videoRef = useRef<HTMLVideoElement>(null);
+  const videoContainerRef = useRef<HTMLDivElement>(null);
+  const [videoAspect, setVideoAspect] = useState(16 / 9);
+  const [containerSize, setContainerSize] = useState({ width: 1000, height: 400 });
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const sourceEpochRef = useRef(0);
+  const mountedRef = useRef(true);
   const streamRef = useRef<MediaStream | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const fidRef = useRef(0);
@@ -69,7 +78,7 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [fps, setFps] = useState(0);
   const [latency, setLatency] = useState(0);
-  const [confidence, setConfidence] = useState(0.35);
+  const [confidence, setConfidence] = useState(0.20);
   const [drawing, setDrawing] = useState(false);
   const [vertices, setVertices] = useState<number[][]>([]);
   const [zoneName, setZoneName] = useState('Entrance Gate');
@@ -78,6 +87,22 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
   const [rtspUrl, setRtspUrl] = useState('rtsp://127.0.0.1:8554/gate-1');
 
   zonesRef.current = zones;
+
+  useEffect(() => {
+    if (!videoContainerRef.current) return;
+    const observer = new ResizeObserver(([entry]) => setContainerSize({ width: entry.contentRect.width, height: entry.contentRect.height }));
+    observer.observe(videoContainerRef.current);
+    return () => observer.disconnect();
+  }, [mode]);
+
+  useEffect(() => {
+    apiFetch<CrowdEvent[]>('/events').then((list) => {
+      setEvents(list);
+      setSelectedEventId((current) => current || list.find((event) => event.id === localStorage.getItem('crowdguard.selectedEventId'))?.id || list[0]?.id || '');
+    }).catch((e) => setError(`Events unavailable: ${e.message}`));
+    apiFetch<{ configured: boolean; enabled: boolean }>('/notifications/status')
+      .then((status) => setTelegramReady(status.configured && status.enabled)).catch(() => setTelegramReady(false));
+  }, []);
 
   // Poll demo simulation when in simulation mode
   useEffect(() => {
@@ -107,11 +132,13 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
   const refreshAlerts = useCallback(async () => {
     try {
       const a = await apiFetch<AlertItem[]>('/alerts');
-      setAlerts(a);
+      const scoped = a.filter((item) => item.event_id === selectedEventId);
+      setAlerts(scoped);
+      alarm.update(scoped);
     } catch {
       // ignore
     }
-  }, []);
+  }, [selectedEventId]);
 
   useEffect(() => {
     apiFetch('/status')
@@ -134,18 +161,32 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
       setError('');
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
       const socket = new WebSocket(`${proto}://${location.host}/ws/frames`);
+      let started = false;
       wsRef.current = socket;
+      const startTimeout = window.setTimeout(() => {
+        if (wsRef.current === socket && !started) {
+          setError('Monitoring did not start. Check the server and model status.');
+          socket.close();
+        }
+      }, 10000);
       socket.onopen = () => {
         setConnected(true);
-        socket.send(JSON.stringify({ type: 'start', source: src }));
-        setRunning(true);
-        setAnalysisPaused(false);
+        socket.send(JSON.stringify({ type: 'start', source: src, eventId: selectedEventId }));
       };
       socket.onmessage = (e) => {
+        if (wsRef.current !== socket) return;
         const d = JSON.parse(e.data);
         if (d.type === 'error') {
           setError(d.message);
           pendingRef.current = false;
+          if (!started) socket.close();
+          return;
+        }
+        if (d.type === 'started') {
+          started = true;
+          window.clearTimeout(startTimeout);
+          setRunning(true);
+          setAnalysisPaused(false);
           return;
         }
         if (d.type === 'result') {
@@ -179,15 +220,22 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
       };
       socket.onerror = () => setError('WebSocket connection failed. Ensure FastAPI backend is running on port 8001.');
       socket.onclose = () => {
+        window.clearTimeout(startTimeout);
+        if (wsRef.current !== socket) return;
+        setError((current) => current || 'Monitoring connection closed. Reconnect the source to continue.');
+        streamRef.current?.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+        videoRef.current?.pause();
         setConnected(false);
         setRunning(false);
         pendingRef.current = false;
       };
     },
-    [refreshAlerts]
+    [refreshAlerts, selectedEventId]
   );
 
   const stopAll = () => {
+    sourceEpochRef.current += 1;
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
     videoRef.current?.pause();
@@ -195,20 +243,35 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
       wsRef.current.send(JSON.stringify({ type: 'stop' }));
     }
     wsRef.current?.close();
+    wsRef.current = null;
     setRunning(false);
     setPlaying(false);
     setConnected(false);
     setAnalysisPaused(false);
     setBoxes([]);
+    setZoneResults({});
   };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      streamRef.current?.getTracks().forEach((track) => track.stop());
+      wsRef.current?.close();
+      pendingRef.current = false;
+      sentMediaTimesRef.current.clear();
+    };
+  }, []);
 
   const startWebcam = async () => {
     setMode('cv');
     setError('');
     try {
       stopAll();
+      const epoch = sourceEpochRef.current;
       setUploadedReady(false);
       const s = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      if (!mountedRef.current || epoch !== sourceEpochRef.current) { s.getTracks().forEach((track) => track.stop()); return; }
       streamRef.current = s;
       if (videoRef.current) {
         videoRef.current.srcObject = s;
@@ -229,6 +292,7 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
     setError('');
     try {
       stopAll();
+      const epoch = sourceEpochRef.current;
       frameCacheRef.current = [];
       setProcessingTime(0);
       setPlaybackTime(0);
@@ -238,6 +302,7 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
         method: 'POST',
         body: fd,
       });
+      if (!mountedRef.current || epoch !== sourceEpochRef.current) return;
       const src = `video:${d.id}`;
       setSource(src);
       setSourceName(file.name);
@@ -256,13 +321,17 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
     }
   };
 
-  const startUploadedAnalysis = () => {
+  const startUploadedAnalysis = async () => {
     if (!source.startsWith('video:') || !videoRef.current) return;
     frameCacheRef.current = [];
     setProcessingTime(0);
     videoRef.current.currentTime = 0;
-    videoRef.current.play();
-    startConnection(source);
+    try {
+      await videoRef.current.play();
+      if (mountedRef.current) startConnection(source);
+    } catch (e: any) {
+      setError(`Video playback failed: ${e.message}`);
+    }
   };
 
   const restartUploadedAnalysis = () => {
@@ -271,7 +340,7 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
       videoRef.current.currentTime = 0;
       setPlaybackTime(0);
     }
-    setTimeout(() => startUploadedAnalysis(), 150);
+    startUploadedAnalysis();
   };
 
   const sendFrame = useCallback(() => {
@@ -389,6 +458,8 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
     const secs = (s % 60).toFixed(1).padStart(4, '0');
     return `${String(mins).padStart(2, '0')}:${secs}`;
   };
+  const imageWidth = Math.min(containerSize.width, containerSize.height * videoAspect);
+  const imageHeight = imageWidth / videoAspect;
 
   return (
     <div className="space-y-5">
@@ -403,7 +474,7 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
         {/* Mode Switcher */}
         <div className="flex flex-wrap gap-2">
           <button
-            onClick={() => setMode('simulation')}
+            onClick={() => { stopAll(); setMode('simulation'); }}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${
               mode === 'simulation'
                 ? 'bg-amber-500/20 border-amber-400 text-amber-200'
@@ -413,7 +484,7 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
             Simulation Mode (DEMO DATA)
           </button>
           <button
-            onClick={() => setMode('cv')}
+            onClick={() => { stopAll(); setMode('cv'); }}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${
               mode === 'cv'
                 ? 'bg-cyan-600/25 border-cyan-400 text-cyan-200'
@@ -422,18 +493,18 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
           >
             Real CV (Webcam / Video)
           </button>
-          <button
-            onClick={() => setMode('rtsp')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${
-              mode === 'rtsp'
-                ? 'bg-slate-700 border-slate-400 text-white'
-                : 'bg-slate-900 border-slate-700 text-slate-300'
-            }`}
-          >
-            RTSP / CCTV Architecture
-          </button>
         </div>
       </div>
+
+      <label className="flex items-center gap-3 text-sm text-slate-300">
+        Event
+        <select className="rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-sm text-white" value={selectedEventId} onChange={(e) => { stopAll(); setSelectedEventId(e.target.value); localStorage.setItem('crowdguard.selectedEventId', e.target.value); }}>
+          {events.length === 0 && <option value="">Select an event</option>}
+          {events.map((event) => <option key={event.id} value={event.id}>{event.name}</option>)}
+        </select>
+      </label>
+      <div className="text-xs text-slate-400">Source: {mode === 'simulation' ? 'DEMO DATA' : !source ? 'No source selected' : source.startsWith('video:') ? 'RECORDED VIDEO' : 'REAL CAMERA'} · Sound: {alarm.enabled ? alarm.muted ? 'Muted' : 'Enabled' : 'Disabled'} · Telegram: {telegramReady ? 'Configured' : 'Disabled or unavailable'}</div>
+      {mode === 'simulation' && <button className="text-xs text-slate-400 underline w-fit" onClick={async () => { try { await apiFetch('/demo/reset', { method: 'POST' }); setDemoTick(null); setDemoChart([]); refreshAlerts(); } catch (e: any) { setError(e.message); } }}>Reset demo data</button>}
 
       {/* SIMULATION MODE */}
       {mode === 'simulation' && (
@@ -595,16 +666,18 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
               </div>
 
               {/* Video Canvas + Synchronized Overlay */}
-              <div className="relative bg-black h-[400px] flex items-center justify-center" onClick={videoPoint}>
+              <div ref={videoContainerRef} className="relative bg-black h-[480px] flex items-center justify-center">
+                <div className="relative" style={{ width: imageWidth, height: imageHeight }} onClick={videoPoint}>
                 <video
                   ref={videoRef}
                   playsInline
                   muted
+                  onLoadedMetadata={() => { if (videoRef.current?.videoWidth && videoRef.current.videoHeight) setVideoAspect(videoRef.current.videoWidth / videoRef.current.videoHeight); }}
                   onPlay={() => setPlaying(true)}
                   onPause={() => setPlaying(false)}
                   onSeeked={() => videoRef.current && syncOverlayForTime(videoRef.current.currentTime)}
                   onTimeUpdate={() => videoRef.current && syncOverlayForTime(videoRef.current.currentTime)}
-                  className="w-full h-full object-contain"
+                  className="w-full h-full object-fill"
                 />
                 <canvas ref={canvasRef} className="hidden" />
                 <div className="absolute inset-0 pointer-events-none">
@@ -647,6 +720,7 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
                       </g>
                     ))}
                   </svg>
+                </div>
                 </div>
                 {!source && (
                   <div className="absolute inset-0 flex flex-col items-center justify-center text-center p-6">

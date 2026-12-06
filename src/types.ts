@@ -88,6 +88,7 @@ export interface Box {
 
 export interface AlertItem {
   id: string;
+  event_id: string;
   zone: string;
   zone_name: string;
   source: string;
@@ -106,6 +107,8 @@ export interface AlertItem {
   resolved: number;
   resolved_by?: string;
   resolved_at?: number;
+  resolution_kind?: string;
+  operator_note?: string;
   snapshot?: string;
 }
 

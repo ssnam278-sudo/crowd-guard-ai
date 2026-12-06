@@ -183,7 +183,7 @@ def test_api_rbac_validation_reports_cors_and_ws():
         _, buf = cv2.imencode('.jpg', img)
         b64 = 'data:image/jpeg;base64,' + base64.b64encode(buf.tobytes()).decode('ascii')
         with client.websocket_connect('/ws/frames') as ws:
-            ws.send_json({'type': 'start', 'source': 'test:ws'})
+            ws.send_json({'type': 'start', 'source': 'camera:test', 'eventId': client.get('/api/events').json()[0]['id']})
             started = ws.receive_json()
             assert started['type'] == 'started'
             ws.send_json({
@@ -199,3 +199,52 @@ def test_api_rbac_validation_reports_cors_and_ws():
             assert res['zones'] == []
             ws.send_json({'type': 'stop'})
             assert ws.receive_json()['type'] == 'stopped'
+
+
+def test_real_monitoring_incident_stays_with_selected_event(monkeypatch):
+    import crowdshield.main as main_module
+
+    async def four_people(_image, _confidence):
+        return [{'box': [10 + i * 20, 10, 20 + i * 20, 50], 'confidence': 0.8, 'id': i + 1} for i in range(4)]
+
+    monkeypatch.setattr(main_module, 'load_model', lambda: object())
+    monkeypatch.setattr(main_module, 'infer', four_people)
+    monkeypatch.setenv('TELEGRAM_ENABLED', 'false')
+    with TestClient(app) as client:
+        ids = []
+        for name in ('Monitor A', 'Monitor B'):
+            response = client.post('/api/events', json={'name': name, 'city': 'Delhi', 'venue': 'Test venue'})
+            assert response.status_code == 200
+            ids.append(response.json()['id'])
+        image = np.zeros((100, 100, 3), dtype=np.uint8)
+        _, encoded = cv2.imencode('.jpg', image)
+        jpg = 'data:image/jpeg;base64,' + base64.b64encode(encoded.tobytes()).decode('ascii')
+        zone = {'id': 'gate', 'name': 'Gate', 'polygon': [[0, 0], [1, 0], [1, 1], [0, 1]], 'warning': 3, 'alert': 4, 'duration': 5, 'recovery': 5}
+        with client.websocket_connect('/ws/frames') as ws:
+            ws.send_json({'type': 'start', 'source': 'camera:test-event-scope', 'eventId': ids[0]})
+            assert ws.receive_json()['type'] == 'started'
+            for index, at in enumerate((0, 4.9, 5.0), 1):
+                ws.send_json({'type': 'frame', 'frameId': index, 'mediaTime': at, 'image': jpg, 'zones': [zone]})
+                result = ws.receive_json()
+                assert result['type'] == 'result'
+            report_a = client.get(f'/api/reports/{ids[0]}').json()
+            report_b = client.get(f'/api/reports/{ids[1]}').json()
+            assert len(report_a['alerts']) == 1
+            assert report_b['alerts'] == []
+            incident = report_a['alerts'][0]
+            assert 'configured limit of 4' in incident['explanation']
+            assert client.post(f'/api/alerts/{incident["id"]}/acknowledge', json={'note': 'Checking gate'}).status_code == 200
+            after_ack = client.get(f'/api/reports/{ids[0]}').json()['alerts'][0]
+            assert after_ack['acknowledged'] == 1 and after_ack['resolved'] == 0
+            assert client.post(f'/api/alerts/{incident["id"]}/resolve', json={'note': 'Manual review complete'}).status_code == 200
+            after_manual = client.get(f'/api/reports/{ids[0]}').json()['alerts'][0]
+            assert after_manual['resolution_kind'] == 'manual'
+            assert after_manual['seconds_to_acknowledge'] is not None
+            ws.send_json({'type': 'stop'})
+            assert ws.receive_json()['type'] == 'stopped'
+        for event_id in ids:
+            client.delete(f'/api/events/{event_id}')
+        from crowdshield.db import get_db
+        with get_db() as db:
+            db.executemany('DELETE FROM alerts WHERE event_id=?', [(event_id,) for event_id in ids])
+            db.executemany('DELETE FROM density_history WHERE event_id=?', [(event_id,) for event_id in ids])

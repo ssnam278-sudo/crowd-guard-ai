@@ -12,9 +12,15 @@ export default function SettingsPage({ role, onChangeRole }: Props) {
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState('');
+  const [telegram, setTelegram] = useState<{ configured: boolean; enabled: boolean; minimum_severity: string; demo_enabled: boolean; recorded_enabled: boolean; deliveries: Array<{ kind: string; status: string }> } | null>(null);
+  const [testQueued, setTestQueued] = useState(false);
 
   useEffect(() => {
     apiFetch<Record<string, string>>('/settings').then(setSettings);
+    const refresh = () => apiFetch('/notifications/status').then(setTelegram).catch(() => {});
+    refresh();
+    const timer = setInterval(refresh, 3000);
+    return () => clearInterval(timer);
   }, []);
 
   const save = async () => {
@@ -39,6 +45,13 @@ export default function SettingsPage({ role, onChangeRole }: Props) {
       {error && (
         <div className="p-3 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs">{error}</div>
       )}
+      <section className="rounded-xl border border-slate-800 bg-[#0d1925] p-5 text-sm text-slate-300 space-y-2">
+        <h2 className="text-white font-semibold">Telegram delivery</h2>
+        <p>{telegram?.configured && telegram.enabled ? 'Enabled' : 'Disabled or missing server credentials'} · Minimum severity: {telegram?.minimum_severity || 'critical'}</p>
+        <p>Demo notifications: {telegram?.demo_enabled ? 'enabled' : 'disabled'} · Recorded video: {telegram?.recorded_enabled ? 'enabled' : 'disabled'}</p>
+        <button className="px-3 py-2 rounded-lg bg-slate-800 border border-slate-700" onClick={async () => { try { await apiFetch('/notifications/test', { method: 'POST' }); setTestQueued(true); } catch (e: any) { setError(e.message); } }}>Send test notification</button>
+        {testQueued && <p>Test delivery: {telegram?.deliveries.find((delivery) => delivery.kind === 'test')?.status || 'pending'}. Queued does not mean delivered.</p>}
+      </section>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
         <div className="rounded-xl border border-slate-800 bg-[#0d1925] p-5 space-y-4 text-xs">

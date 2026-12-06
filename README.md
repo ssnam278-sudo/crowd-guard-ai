@@ -1,5 +1,9 @@
 # CrowdGuard AI
 
+CrowdGuard AI connects pre-event readiness planning with live congestion monitoring, explainable alerts, and measurable operator response.
+
+**Plan → Monitor → Explain → Alert → Respond → Review**
+
 **Predict Before. Prevent Early. Protect Everyone.**
 
 CrowdGuard AI is a full-stack public-safety decision-support platform combining **Proactive Pre-Event Risk Intelligence** (explainable readiness scoring, What-If scenario simulation, and an OpenStreetMap Regional Risk Radar) with **Real-Time Crowd Density & Flow Monitoring** (Ultralytics YOLO11n person detection, ByteTrack temporary tracking, Farneback optical-flow movement analysis, and polygon zone alerts).
@@ -16,6 +20,8 @@ CrowdGuard AI is a full-stack public-safety decision-support platform combining 
 ---
 
 ## Quick Start (Windows PowerShell)
+
+For the 90-second presentation, setup, notification configuration, limitations, and judge Q&A, see [docs/JUDGE_DEMO.md](docs/JUDGE_DEMO.md).
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass
@@ -63,8 +69,8 @@ Defined in `backend/crowdshield/db.py`:
 
 ## Testing
 ```powershell
-cd backend
-..\.venv312\Scripts\python.exe -m pytest -q
+$env:PYTHONPATH='backend'
+.\.venv312\Scripts\python.exe -m pytest backend\tests -q
 ```
 Frontend production build:
 ```powershell

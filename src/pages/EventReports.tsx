@@ -12,7 +12,7 @@ export default function EventReports() {
   useEffect(() => {
     apiFetch<CrowdEvent[]>('/events').then((evs) => {
       setEvents(evs);
-      const completed = evs.find((e) => e.status === 'completed') || evs[0];
+      const completed = evs.find((e) => e.id === localStorage.getItem('crowdguard.selectedEventId')) || evs.find((e) => e.status === 'completed') || evs[0];
       if (completed) setEventId(completed.id);
     });
   }, []);
@@ -40,7 +40,7 @@ export default function EventReports() {
         <div className="flex gap-2">
           <select
             value={eventId}
-            onChange={(e) => setEventId(e.target.value)}
+            onChange={(e) => { setEventId(e.target.value); localStorage.setItem('crowdguard.selectedEventId', e.target.value); }}
             className="rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-slate-100"
           >
             {events.map((ev) => (
@@ -80,6 +80,17 @@ export default function EventReports() {
               </div>
             </div>
           </div>
+
+          <section className="rounded-xl border border-slate-800 bg-[#0d1925] p-5">
+            <h2 className="text-sm font-semibold text-white mb-3">Incident response timeline</h2>
+            {report.alerts.length === 0 ? <p className="text-xs text-slate-400">No incidents recorded for this event</p> : report.alerts.map((incident: any) => (
+              <div key={incident.id} className="border-t border-slate-800 py-3 text-xs text-slate-300">
+                <strong>{incident.zone_name}</strong> · {incident.data_source} · {incident.severity}
+                <div className="mt-1 text-slate-400">Detected {new Date(incident.activated * 1000).toLocaleString()} → {incident.acknowledged_at ? `Acknowledged after ${incident.seconds_to_acknowledge}s` : 'Awaiting acknowledgement'} → {incident.resolved_at ? `${incident.resolution_kind || 'Resolved'} at ${new Date(incident.resolved_at * 1000).toLocaleTimeString()}` : 'Open'}</div>
+                <div className="mt-1 text-slate-400">Telegram: {incident.notification_status}{incident.operator_note ? ` · Note: ${incident.operator_note}` : ''}</div>
+              </div>
+            ))}
+          </section>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
             <div className="lg:col-span-7 rounded-xl border border-slate-800 bg-[#0d1925] p-5">

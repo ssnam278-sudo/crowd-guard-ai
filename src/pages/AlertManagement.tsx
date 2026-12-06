@@ -2,15 +2,23 @@ import { useEffect, useState } from 'react';
 import { AlertTriangle, Check, CheckCheck, Download, ShieldCheck } from 'lucide-react';
 import { apiFetch } from '../api';
 import { AlertItem } from '../types';
+import { alarm } from '../alarm';
 
 export default function AlertManagement() {
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [filter, setFilter] = useState<'all' | 'active' | 'unacknowledged'>('all');
   const [error, setError] = useState('');
+  const [notes, setNotes] = useState<Record<string, string>>({});
+  const [soundEnabled, setSoundEnabled] = useState(alarm.enabled);
+  const [muted, setMuted] = useState(alarm.muted);
+  const [volume, setVolume] = useState(alarm.volume);
+  const [telegram, setTelegram] = useState<{ configured: boolean; enabled: boolean; deliveries: Array<{ incident_id: string; status: string }> } | null>(null);
 
   const load = async () => {
     const list = await apiFetch<AlertItem[]>('/alerts');
     setAlerts(list);
+    alarm.update(list);
+    apiFetch('/notifications/status').then(setTelegram).catch(() => {});
   };
 
   useEffect(() => {
@@ -22,7 +30,7 @@ export default function AlertManagement() {
   const acknowledge = async (id: string) => {
     setError('');
     try {
-      await apiFetch(`/alerts/${id}/acknowledge`, { method: 'POST' });
+      await apiFetch(`/alerts/${id}/acknowledge`, { method: 'POST', body: JSON.stringify({ note: notes[id] || '' }) });
       load();
     } catch (err: any) {
       setError(err.message);
@@ -32,7 +40,7 @@ export default function AlertManagement() {
   const resolve = async (id: string) => {
     setError('');
     try {
-      await apiFetch(`/alerts/${id}/resolve`, { method: 'POST' });
+      await apiFetch(`/alerts/${id}/resolve`, { method: 'POST', body: JSON.stringify({ note: notes[id] || '' }) });
       load();
     } catch (err: any) {
       setError(err.message);
@@ -52,7 +60,7 @@ export default function AlertManagement() {
         <div>
           <h1 className="text-2xl font-bold text-white">Alert Management & Operator Response</h1>
           <p className="text-xs text-slate-400 mt-0.5">
-            Every alert includes its data source, confidence, plain-English explanation, and recommended preventive action.
+            Review the observed trigger, acknowledge it, and record the operator response.
           </p>
         </div>
         <button
@@ -62,6 +70,15 @@ export default function AlertManagement() {
           <Download size={14} /> Export Incident CSV
         </button>
       </div>
+
+      <div className="flex gap-2">
+        <button className="px-3 py-1.5 rounded-lg border border-slate-700 text-xs" onClick={async () => { await alarm.enable(); setSoundEnabled(alarm.enabled); setMuted(alarm.muted); if (alarm.blocked) setError('Browser blocked sound. Click Enable sound again.'); }}>{soundEnabled ? 'Sound enabled' : 'Enable sound'}</button>
+        <button className="px-3 py-1.5 rounded-lg border border-slate-700 text-xs" disabled={!soundEnabled} onClick={() => alarm.test()}>Test sound</button>
+        <button className="px-3 py-1.5 rounded-lg border border-slate-700 text-xs" disabled={!soundEnabled} onClick={() => { alarm.setMuted(!muted); setMuted(alarm.muted); }}>{muted ? 'Unmute' : 'Mute'}</button>
+        <button className="px-3 py-1.5 rounded-lg border border-slate-700 text-xs" disabled={!soundEnabled} onClick={() => alarm.snooze(5)}>Snooze 5 min</button>
+        <label className="text-xs text-slate-400 flex items-center gap-1">Volume <input aria-label="Alarm volume" type="range" min="0" max="0.5" step="0.05" value={volume} onChange={(e) => { alarm.volume = Number(e.target.value); setVolume(alarm.volume); }} /></label>
+      </div>
+      <div className="text-xs text-slate-400">Telegram: {telegram?.configured && telegram.enabled ? 'Enabled' : 'Not configured or disabled'} · Sound: {soundEnabled ? muted ? 'Muted' : 'Ready' : 'Disabled'}</div>
 
       <div className="flex gap-2">
         {(['all', 'active', 'unacknowledged'] as const).map((f) => (
@@ -106,7 +123,7 @@ export default function AlertManagement() {
                   />
                   <b className="text-sm text-white">{a.zone_name}</b>
                   <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-cyan-300">
-                    {a.data_source} · {Math.round((a.confidence || 0.85) * 100)}% conf
+                    {a.data_source}
                   </span>
                   <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-amber-300">
                     Occupancy {a.occupancy} (Peak {a.peak})
@@ -120,11 +137,16 @@ export default function AlertManagement() {
                   )}
                 </div>
                 <p className="text-xs text-slate-300">
-                  <b>Why triggered:</b> {a.explanation || `Sustained occupancy reached ${a.occupancy} in ${a.zone_name}.`}
+                  <b>Why this alert?</b> {a.explanation || `Sustained occupancy reached ${a.occupancy} in ${a.zone_name}.`}
                 </p>
+                {a.snapshot && <img src={`/api/snapshots/${encodeURIComponent(a.snapshot)}`} alt={`Evidence frame for ${a.zone_name}`} className="w-full max-w-sm max-h-48 object-contain bg-black rounded" />}
                 <p className="text-xs text-emerald-300">
                   <b>Recommended action:</b> {a.recommended_action || 'Review zone feed and deploy trained crowd-management stewards.'}
                 </p>
+                <div className="text-xs text-slate-400">Detected {new Date(a.activated * 1000).toLocaleTimeString()} → {a.acknowledged_at ? `Acknowledged after ${Math.round(a.acknowledged_at - a.activated)}s` : 'Awaiting acknowledgement'} → {a.resolved_at ? `${a.resolution_kind || 'Resolved'} at ${new Date(a.resolved_at * 1000).toLocaleTimeString()}` : 'Condition still open'}</div>
+                {a.operator_note && <div className="text-xs text-slate-300">Operator note: {a.operator_note}</div>}
+                <div className="text-xs text-slate-400">Telegram: {telegram?.deliveries.find((delivery) => delivery.incident_id === a.id)?.status || 'Not queued'}</div>
+                {!a.resolved && <input aria-label={`Operator note for ${a.zone_name}`} className="w-full rounded bg-slate-900 border border-slate-700 px-3 py-2 text-xs" placeholder="Operator note" value={notes[a.id] || ''} onChange={(e) => setNotes((current) => ({ ...current, [a.id]: e.target.value }))} />}
                 <div className="text-[11px] text-slate-500 font-mono">
                   {new Date(a.activated * 1000).toLocaleString()}
                   {a.acknowledged_by ? ` · Ack by ${a.acknowledged_by}` : ''}

@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from .advisory_engine import generate_bilingual_advisory
 from .db import DATA, ROOT, SNAP_DIR, get_db, init_db, log_audit
 from .logic import ZoneMonitor, compute_optical_flow_metrics, point_in_polygon, valid_polygon, valid_thresholds
+from .notifications import enqueue as enqueue_notification, status as telegram_status, worker as telegram_worker
 from .risk_engine import evaluate_event_risk
 from .simulator import SCENARIO_META, simulator
 
@@ -44,6 +45,7 @@ model_error: Optional[str] = None
 model_lock = Lock()
 inference_lock = asyncio.Semaphore(1)
 sessions: Dict[str, Dict[str, Any]] = {}
+active_demo_event_id: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -81,6 +83,10 @@ class MonitorToggleRequest(BaseModel):
     enabled: bool = True
 
 
+class IncidentActionRequest(BaseModel):
+    note: str = Field(default='', max_length=500)
+
+
 class RadarWatchRequest(BaseModel):
     title: str = Field(default='Enhanced Monitoring Watch', min_length=1, max_length=120)
     city: str = Field(default='Lucknow', min_length=1, max_length=80)
@@ -114,7 +120,15 @@ def load_model():
 async def lifespan(app: FastAPI):
     init_db()
     asyncio.get_running_loop().run_in_executor(None, load_model)
-    yield
+    notification_task = asyncio.create_task(telegram_worker())
+    try:
+        yield
+    finally:
+        notification_task.cancel()
+        try:
+            await notification_task
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(title='CrowdGuard AI', version='2.1.0', lifespan=lifespan)
@@ -411,6 +425,7 @@ async def list_scenarios():
 @app.post('/api/demo/scenario/{name}')
 async def activate_scenario(
     name: str,
+    eventId: str = '',
     x_operator_name: Optional[str] = Header(default=None),
     x_operator_role: Optional[str] = Header(default=None),
 ):
@@ -418,11 +433,18 @@ async def activate_scenario(
         raise HTTPException(404, 'Unknown demo scenario')
     result = simulator.set_scenario(name)
     meta = SCENARIO_META[name]
+    created_demo_ids = []
+    global active_demo_event_id
+    active_demo_event_id = eventId or meta['event_id']
+    with get_db() as c:
+        if not c.execute('SELECT 1 FROM events WHERE id=?', (active_demo_event_id,)).fetchone():
+            raise HTTPException(404, 'Selected demo event not found')
     actor, role = _actor(x_operator_name, x_operator_role)
     with get_db() as c:
         log_audit(c, actor, role, 'ACTIVATE_DEMO_SCENARIO', meta['label'], 'DEMO DATA simulation mode')
         for al in result['alerts']:
-            existing = c.execute('SELECT id FROM alerts WHERE id=? AND resolved=0', (al['id'],)).fetchone()
+            demo_alert_id = f"{al['id']}:{active_demo_event_id}"
+            existing = c.execute('SELECT id FROM alerts WHERE id=? AND resolved=0', (demo_alert_id,)).fetchone()
             if not existing:
                 c.execute(
                     '''INSERT OR REPLACE INTO alerts (
@@ -431,17 +453,47 @@ async def activate_scenario(
                         acknowledged, resolved
                     ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0)''',
                     (
-                        al['id'], meta['event_id'], al['zone'], al['zone_name'], f'demo:{name}', 'DEMO DATA',
-                        0.92, al['severity'], al['explanation'], al['recommended_action'],
+                        demo_alert_id, active_demo_event_id, al['zone'], al['zone_name'], f'demo:{name}', 'DEMO DATA',
+                        0.0, al['severity'], al['explanation'], al['recommended_action'],
                         time.time(), al['occupancy'], al['occupancy'], json.dumps({'mode': 'demo'}),
                     ),
                 )
+                created_demo_ids.append(demo_alert_id)
+    for incident_id in created_demo_ids:
+        try:
+            enqueue_notification(incident_id, 'detected')
+        except Exception:
+            pass
     return result
 
 
 @app.get('/api/demo/tick')
 async def demo_tick():
-    return simulator.step()
+    result = simulator.step()
+    event_id = active_demo_event_id or SCENARIO_META[simulator.active_scenario]['event_id']
+    with get_db() as c:
+        for zone in result['zones']:
+            c.execute('INSERT INTO density_history(id,event_id,source,zone_name,occupancy,density_ratio,flow_score,data_source,timestamp) VALUES(?,?,?,?,?,?,?,?,?)',
+                      (uuid.uuid4().hex, event_id, f'demo:{simulator.active_scenario}', zone['name'], zone['count'], zone['density_pct'] / 100, zone['turbulence'], 'DEMO DATA', time.time()))
+    return result
+
+
+@app.post('/api/demo/reset')
+async def reset_demo(
+    x_operator_name: Optional[str] = Header(default=None),
+    x_operator_role: Optional[str] = Header(default=None),
+):
+    actor, role = _actor(x_operator_name, x_operator_role)
+    _require_role(role, {'Admin', 'Control Room Operator'}, 'reset demo data')
+    with get_db() as c:
+        c.execute("DELETE FROM notification_outbox WHERE incident_id IN (SELECT id FROM alerts WHERE data_source='DEMO DATA')")
+        c.execute("DELETE FROM alerts WHERE data_source='DEMO DATA'")
+        c.execute("DELETE FROM density_history WHERE data_source='DEMO DATA'")
+        log_audit(c, actor, role, 'RESET_DEMO_DATA', '', 'Only DEMO DATA records removed')
+    simulator.set_scenario('normal')
+    global active_demo_event_id
+    active_demo_event_id = None
+    return {'reset': True}
 
 
 # ---------------------------------------------------------------------------
@@ -539,9 +591,36 @@ async def alerts():
         return [dict(x) for x in c.execute('SELECT * FROM alerts ORDER BY activated DESC LIMIT 500').fetchall()]
 
 
+@app.get('/api/notifications/status')
+async def notification_status():
+    with get_db() as db:
+        deliveries = [dict(row) for row in db.execute(
+            'SELECT incident_id,event_id,kind,status,attempts,created,sent_at,last_error FROM notification_outbox ORDER BY created DESC LIMIT 30'
+        )]
+    return {**telegram_status(), 'deliveries': deliveries}
+
+
+@app.post('/api/notifications/test')
+async def test_notification(
+    x_operator_name: Optional[str] = Header(default=None),
+    x_operator_role: Optional[str] = Header(default=None),
+):
+    actor, role = _actor(x_operator_name, x_operator_role)
+    _require_role(role, {'Admin', 'Control Room Operator'}, 'test Telegram delivery')
+    cfg = telegram_status()
+    if not cfg['configured'] or not cfg['enabled']:
+        raise HTTPException(400, 'Telegram is not enabled and configured on the server')
+    nid = uuid.uuid4().hex
+    with get_db() as db:
+        db.execute('INSERT INTO notification_outbox(id,dedupe_key,incident_id,event_id,kind,message,next_attempt,created) VALUES(?,?,?,?,?,?,?,?)',
+                   (nid, nid, None, None, 'test', f'CrowdGuard AI test notification from {actor} — no incident', time.time(), time.time()))
+    return {'queued': True, 'id': nid}
+
+
 @app.post('/api/alerts/{alert_id}/acknowledge')
 async def acknowledge(
     alert_id: str,
+    payload: IncidentActionRequest = IncidentActionRequest(),
     x_operator_name: Optional[str] = Header(default=None),
     x_operator_role: Optional[str] = Header(default=None),
 ):
@@ -549,8 +628,8 @@ async def acknowledge(
     _require_role(role, {'Admin', 'Control Room Operator'}, 'acknowledge alerts')
     with get_db() as c:
         cur = c.execute(
-            'UPDATE alerts SET acknowledged=1, acknowledged_by=?, acknowledged_at=? WHERE id=?',
-            (actor, time.time(), alert_id),
+            'UPDATE alerts SET acknowledged=1, acknowledged_by=?, acknowledged_at=?, operator_note=? WHERE id=? AND acknowledged=0',
+            (actor, time.time(), payload.note.strip(), alert_id),
         )
         if not cur.rowcount:
             raise HTTPException(404, 'Alert not found')
@@ -561,6 +640,7 @@ async def acknowledge(
 @app.post('/api/alerts/{alert_id}/resolve')
 async def resolve_alert(
     alert_id: str,
+    payload: IncidentActionRequest = IncidentActionRequest(),
     x_operator_name: Optional[str] = Header(default=None),
     x_operator_role: Optional[str] = Header(default=None),
 ):
@@ -568,8 +648,8 @@ async def resolve_alert(
     _require_role(role, {'Admin', 'Control Room Operator'}, 'resolve alerts')
     with get_db() as c:
         cur = c.execute(
-            'UPDATE alerts SET resolved=1, resolved_by=?, resolved_at=? WHERE id=?',
-            (actor, time.time(), alert_id),
+            "UPDATE alerts SET resolved=1, resolved_by=?, resolved_at=?, resolution_kind='manual', operator_note=CASE WHEN ?='' THEN operator_note ELSE ? END WHERE id=? AND resolved=0",
+            (actor, time.time(), payload.note.strip(), payload.note.strip(), alert_id),
         )
         if not cur.rowcount:
             raise HTTPException(404, 'Alert not found')
@@ -723,6 +803,11 @@ async def get_event_report(event_id: str):
                 (event_id,),
             ).fetchall()
         ]
+        for alert in alerts_rows:
+            delivery = c.execute('SELECT status,sent_at FROM notification_outbox WHERE incident_id=? ORDER BY created DESC LIMIT 1', (alert['id'],)).fetchone()
+            alert['notification_status'] = delivery['status'] if delivery else 'not queued'
+            alert['notification_sent_at'] = delivery['sent_at'] if delivery else None
+            alert['seconds_to_acknowledge'] = round(alert['acknowledged_at'] - alert['activated'], 1) if alert['acknowledged_at'] else None
 
     peak_occ = max((h['occupancy'] for h in history), default=0)
     avg_occ = round(sum(h['occupancy'] for h in history) / len(history), 1) if history else 0.0
@@ -809,7 +894,7 @@ async def infer(image, conf: float):
             if m is None:
                 raise RuntimeError(model_error or 'YOLO model is loading')
             h, w = image.shape[:2]
-            scale = min(960 / w, 720 / h, 1)
+            scale = min(1280 / w, 960 / h, 1)
             frame = cv2.resize(image, (int(w * scale), int(h * scale))) if scale < 1 else image
             res = m.track(
                 frame,
@@ -817,6 +902,8 @@ async def infer(image, conf: float):
                 tracker='bytetrack.yaml',
                 classes=[0],
                 conf=conf,
+                imgsz=960,
+                max_det=1000,
                 verbose=False,
                 device=0 if __import__('torch').cuda.is_available() else 'cpu',
             )[0]
@@ -852,10 +939,21 @@ async def frames(ws: WebSocket):
                 sid = msg.get('session') or uuid.uuid4().hex
                 source = str(msg.get('source', ''))[:120]
                 event_id = str(msg.get('eventId', ''))[:40]
+                with get_db() as c:
+                    event = c.execute('SELECT id FROM events WHERE id=?', (event_id,)).fetchone()
+                if not event:
+                    await ws.send_json({'type': 'error', 'message': 'Select a registered event before starting real monitoring.'})
+                    continue
+                if not source.startswith(('camera:', 'video:')):
+                    await ws.send_json({'type': 'error', 'message': 'Choose a webcam or recorded video source.'})
+                    continue
                 if any(k != sid for k in sessions):
                     await ws.send_json({'type': 'error', 'message': 'Inference capacity is in use. Stop the active analysis session first.'})
                     continue
-                sessions[sid] = {'source': source, 'event_id': event_id, 'zones': {}, 'last': time.monotonic(), 'prev_gray': None}
+                if load_model() is None:
+                    await ws.send_json({'type': 'error', 'message': f'Person detector unavailable: {model_error or "model is loading"}'})
+                    continue
+                sessions[sid] = {'source': source, 'event_id': event_id, 'zones': {}, 'recent_counts': {}, 'last_history': {}, 'last': time.monotonic(), 'prev_gray': None}
                 if model is not None and getattr(model, 'predictor', None) is not None:
                     try:
                         for tracker in model.predictor.trackers:
@@ -888,7 +986,7 @@ async def frames(ws: WebSocket):
                 im = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
                 if im is None:
                     raise ValueError('Invalid frame image')
-                conf = float(msg.get('confidence', 0.35))
+                conf = float(msg.get('confidence', 0.20))
                 conf = max(0.05, min(0.95, conf))
                 boxes = await infer(im, conf)
                 gray_small = cv2.resize(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY), (320, 180))
@@ -934,15 +1032,26 @@ async def frames(ws: WebSocket):
                     )
                 )
                 density_per_sqm = round(count / area_sqm, 2) if area_sqm > 0 else None
+                recent_counts = s['recent_counts'].setdefault(zid, [])
+                recent_counts.append(count)
+                del recent_counts[:-5]
+                trend = 'rising' if count > recent_counts[0] else 'falling' if count < recent_counts[0] else 'steady'
                 state = mon.update(count, now)
+                if time.monotonic() - s['last_history'].get(zid, 0) >= 2:
+                    with get_db() as c:
+                        c.execute('INSERT INTO density_history(id,event_id,source,zone_name,occupancy,density_ratio,flow_score,data_source,timestamp) VALUES(?,?,?,?,?,?,?,?,?)',
+                                  (uuid.uuid4().hex, s['event_id'], s['source'], zname, count, round(count / max(a_thr, 1), 3), flow_metrics['turbulence'], 'REAL CV', time.time()))
+                    s['last_history'][zid] = time.monotonic()
                 if state['created']:
                     aid = uuid.uuid4().hex
                     snap = SNAP_DIR / (aid + '.jpg')
                     cv2.imwrite(str(snap), im)
-                    avg_conf = round(sum(b['confidence'] for b in boxes) / max(len(boxes), 1), 2) if boxes else 0.85
+                    avg_conf = round(sum(b['confidence'] for b in boxes) / len(boxes), 2) if boxes else 0.0
                     sev = _derive_cv_severity(count, a_thr, flow_metrics['unusual_movement'])
                     density_note = f' (~{density_per_sqm} people/m²)' if density_per_sqm is not None else ''
-                    expl = f"Sustained occupancy of {count} people{density_note} in {zname} (threshold {a_thr} for {dur}s)."
+                    sustained = round(now - mon.pending_since, 1) if mon.pending_since is not None else dur
+                    movement = 'Irregular movement proxy detected' if flow_metrics['unusual_movement'] else 'No irregular movement proxy flagged'
+                    expl = f'{zname} exceeded its configured limit of {a_thr} people for {sustained} seconds. Current detected count: {count}{density_note}. Recent count trend: {trend}. {movement}. Optical flow is not a crowd pressure measurement.'
                     rec_action = 'Review zone video feed, pace incoming foot traffic, and dispatch venue stewards if needed.'
                     with get_db() as c:
                         c.execute(
@@ -953,25 +1062,41 @@ async def frames(ws: WebSocket):
                             (
                                 aid, s['event_id'], zid, zname, s['source'], 'REAL CV', avg_conf, sev,
                                 expl, rec_action, time.time(), media_time, count, mon.peak,
-                                json.dumps({'warning': w_thr, 'alert': a_thr, 'duration': dur, 'recovery': rec_dur, 'area_sqm': area_sqm}),
+                                json.dumps({'warning': w_thr, 'alert': a_thr, 'duration': dur, 'sustained_seconds': sustained, 'trend': trend, 'movement_proxy': movement, 'recovery': rec_dur, 'area_sqm': area_sqm}),
                                 snap.name,
                             ),
                         )
                     state['alertId'] = aid
                     state['severity'] = sev
+                    try:
+                        enqueue_notification(aid, 'detected')
+                    except Exception:
+                        pass
                 elif mon.incident_open:
                     sev = _derive_cv_severity(count, a_thr, flow_metrics['unusual_movement'])
                     with get_db() as c:
                         c.execute(
-                            "UPDATE alerts SET peak=MAX(peak,?), severity=CASE WHEN ?='critical' THEN 'critical' ELSE severity END WHERE zone=? AND source=? AND resolved=0",
-                            (mon.peak, sev, zid, s['source']),
+                            "UPDATE alerts SET peak=MAX(peak,?), severity=CASE WHEN ?='critical' THEN 'critical' ELSE severity END WHERE zone=? AND source=? AND event_id=? AND resolved=0",
+                            (mon.peak, sev, zid, s['source'], s['event_id']),
                         )
+                        open_alert = c.execute('SELECT id FROM alerts WHERE zone=? AND source=? AND event_id=? AND resolved=0 ORDER BY activated DESC LIMIT 1', (zid, s['source'], s['event_id'])).fetchone()
+                    if sev == 'critical' and open_alert:
+                        try:
+                            enqueue_notification(open_alert['id'], 'escalation')
+                        except Exception:
+                            pass
                 if state['resolved']:
                     with get_db() as c:
+                        open_alert = c.execute('SELECT id FROM alerts WHERE zone=? AND source=? AND event_id=? AND resolved=0 ORDER BY activated DESC LIMIT 1', (zid, s['source'], s['event_id'])).fetchone()
                         c.execute(
-                            'UPDATE alerts SET resolved=1, resolved_at=? WHERE zone=? AND source=? AND resolved=0',
-                            (time.time(), zid, s['source']),
+                            "UPDATE alerts SET resolved=1, resolved_at=?, resolution_kind='observed recovery' WHERE zone=? AND source=? AND event_id=? AND resolved=0",
+                            (time.time(), zid, s['source'], s['event_id']),
                         )
+                    if open_alert:
+                        try:
+                            enqueue_notification(open_alert['id'], 'recovery')
+                        except Exception:
+                            pass
                 results.append({'id': zid, 'count': count, 'density_per_sqm': density_per_sqm, **state})
 
             fps = 1 / max(elapsed, 1e-6)

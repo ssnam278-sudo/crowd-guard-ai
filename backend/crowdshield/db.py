@@ -56,7 +56,9 @@ def init_db() -> None:
             acknowledged_at REAL,
             resolved INTEGER DEFAULT 0,
             resolved_by TEXT,
-            resolved_at REAL
+            resolved_at REAL,
+            resolution_kind TEXT,
+            operator_note TEXT
         );
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
@@ -66,6 +68,20 @@ def init_db() -> None:
             id TEXT PRIMARY KEY,
             source TEXT,
             started REAL
+        );
+        CREATE TABLE IF NOT EXISTS notification_outbox (
+            id TEXT PRIMARY KEY,
+            dedupe_key TEXT NOT NULL UNIQUE,
+            incident_id TEXT,
+            event_id TEXT,
+            kind TEXT NOT NULL,
+            message TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt REAL NOT NULL,
+            created REAL NOT NULL,
+            sent_at REAL,
+            last_error TEXT
         );
         CREATE TABLE IF NOT EXISTS events (
             id TEXT PRIMARY KEY,
@@ -163,6 +179,8 @@ def init_db() -> None:
             ('media_time', 'ALTER TABLE alerts ADD COLUMN media_time REAL'),
             ('acknowledged_by', 'ALTER TABLE alerts ADD COLUMN acknowledged_by TEXT'),
             ('resolved_by', 'ALTER TABLE alerts ADD COLUMN resolved_by TEXT'),
+            ('resolution_kind', 'ALTER TABLE alerts ADD COLUMN resolution_kind TEXT'),
+            ('operator_note', 'ALTER TABLE alerts ADD COLUMN operator_note TEXT'),
         ]
         for col, sql in migrations:
             if col not in cols:

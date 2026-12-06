@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import 'leaflet/dist/leaflet.css';
 import './style.css';
 import './theme.css';
+import './redesign.css';
 import App from './App';
 
 createRoot(document.getElementById('root')!).render(
