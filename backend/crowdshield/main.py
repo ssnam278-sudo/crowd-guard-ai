@@ -10,28 +10,93 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Lock
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel, Field
 
 from .advisory_engine import generate_bilingual_advisory
-from .db import DATA, SNAP_DIR, get_db, init_db, log_audit
+from .db import DATA, ROOT, SNAP_DIR, get_db, init_db, log_audit
 from .logic import ZoneMonitor, compute_optical_flow_metrics, point_in_polygon, valid_polygon, valid_thresholds
 from .risk_engine import evaluate_event_risk
 from .simulator import SCENARIO_META, simulator
 
-MODEL_NAME = os.getenv('CROWDSHIELD_MODEL', 'yolo11n.pt')
+_raw_model = os.getenv('CROWDSHIELD_MODEL', 'yolo11n.pt')
+MODEL_NAME = str((ROOT / _raw_model) if not Path(_raw_model).is_absolute() and (ROOT / _raw_model).is_file() else _raw_model)
 UPLOAD_LIMIT = int(os.getenv('CROWDSHIELD_UPLOAD_LIMIT_MB', '250')) * 1024 * 1024
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv(
+        'CROWDSHIELD_CORS_ORIGINS',
+        'http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174',
+    ).split(',')
+    if o.strip()
+]
+
+VALID_ROLES = {'Admin', 'Control Room Operator', 'Event Organiser', 'Viewer / Judge'}
 
 model = None
 model_error: Optional[str] = None
 model_lock = Lock()
 inference_lock = asyncio.Semaphore(1)
 sessions: Dict[str, Dict[str, Any]] = {}
+
+
+# ---------------------------------------------------------------------------
+# Pydantic Validation Schemas (prevents 500 errors on bad client payloads)
+# ---------------------------------------------------------------------------
+
+class RiskInput(BaseModel):
+    event_type: str = 'concert'
+    expected_attendance: Optional[int] = Field(default=None, ge=0, le=10000000)
+    safe_capacity: Optional[int] = Field(default=None, ge=0, le=10000000)
+    entry_gates: Optional[int] = Field(default=None, ge=0, le=500)
+    exit_gates: Optional[int] = Field(default=None, ge=0, le=500)
+    narrow_passages: Optional[int] = Field(default=0, ge=0, le=500)
+    trained_staff: Optional[int] = Field(default=None, ge=0, le=100000)
+    medical_facilities: Optional[int] = Field(default=0, ge=0, le=500)
+    emergency_services_nearby: Optional[int] = Field(default=1, ge=0, le=1)
+    weather: str = 'moderate'
+    traffic: str = 'moderate'
+    simultaneous_events: Optional[int] = Field(default=0, ge=0, le=100)
+    historical_incidents: Optional[int] = Field(default=0, ge=0, le=100)
+
+
+class EventCreateRequest(RiskInput):
+    name: str = Field(..., min_length=1, max_length=120)
+    city: str = Field(..., min_length=1, max_length=80)
+    venue: str = Field(..., min_length=1, max_length=120)
+    lat: float = Field(default=26.8467, ge=-90, le=90)
+    lng: float = Field(default=80.9462, ge=-180, le=180)
+    event_date: str = Field(default='2026-12-15 18:00', max_length=40)
+    duration_hours: float = Field(default=4.0, gt=0, le=720)
+    status: str = Field(default='upcoming', max_length=20)
+
+
+class MonitorToggleRequest(BaseModel):
+    enabled: bool = True
+
+
+class RadarWatchRequest(BaseModel):
+    title: str = Field(default='Enhanced Monitoring Watch', min_length=1, max_length=120)
+    city: str = Field(default='Lucknow', min_length=1, max_length=80)
+    lat: float = Field(default=26.8467, ge=-90, le=90)
+    lng: float = Field(default=80.9462, ge=-180, le=180)
+    radius_km: float = Field(default=3.5, gt=0.1, le=100)
+    start_window: str = Field(default='2026-12-12 16:00', max_length=40)
+    end_window: str = Field(default='2026-12-12 23:59', max_length=40)
+    reason: str = Field(default='Elevated regional crowd density forecast', max_length=300)
+
+
+class AdvisoryGenerateRequest(BaseModel):
+    event_id: str = ''
+    event_name: str = Field(default='Public Venue', max_length=120)
+    zone_name: str = Field(default='Main Concourse', max_length=80)
+    severity: str = Field(default='warning', max_length=20)
 
 
 def load_model():
@@ -52,21 +117,28 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title='CrowdGuard AI', version='2.0.0', lifespan=lifespan)
+app = FastAPI(title='CrowdGuard AI', version='2.1.0', lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        'http://localhost:5173', 'http://127.0.0.1:5173',
-        'http://localhost:5174', 'http://127.0.0.1:5174',
-        '*',
-    ],
-    allow_methods=['*'],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
     allow_headers=['*'],
 )
 
 
 def _actor(x_operator_name: Optional[str], x_operator_role: Optional[str]):
-    return (x_operator_name or 'Control Room Operator')[:60], (x_operator_role or 'Control Room Operator')[:40]
+    role = (x_operator_role or 'Control Room Operator').strip()
+    if role not in VALID_ROLES:
+        raise HTTPException(403, f'Unrecognised operator role: {role}')
+    return (x_operator_name or 'Control Room Operator')[:60], role
+
+
+def _require_role(role: str, allowed: set[str], action_label: str) -> None:
+    if role not in allowed:
+        raise HTTPException(
+            403,
+            f'Role "{role}" is not permitted to {action_label}. Allowed roles: {", ".join(sorted(allowed))}.',
+        )
 
 
 @app.get('/api/status')
@@ -96,7 +168,7 @@ async def overview():
         'total_events': len(events),
         'high_readiness_events': high_readiness,
         'enhanced_monitoring_events': enhanced_active,
-        'active_monitoring_zones': max(zones_count, 4),
+        'active_monitoring_zones': zones_count,
         'active_alerts': active_alerts,
         'total_alerts': total_alerts,
         'active_radar_watches': watches,
@@ -143,20 +215,27 @@ async def list_events():
 
 @app.post('/api/events')
 async def create_event(
-    payload: Dict[str, Any],
+    payload: EventCreateRequest,
     x_operator_name: Optional[str] = Header(default=None),
     x_operator_role: Optional[str] = Header(default=None),
 ):
-    name = str(payload.get('name', '')).strip()
-    city = str(payload.get('city', '')).strip()
-    venue = str(payload.get('venue', '')).strip()
+    actor, role = _actor(x_operator_name, x_operator_role)
+    _require_role(role, {'Admin', 'Control Room Operator', 'Event Organiser'}, 'register events')
+
+    data = payload.model_dump()
+    name = data['name'].strip()
+    city = data['city'].strip()
+    venue = data['venue'].strip()
     if not name or not city or not venue:
         raise HTTPException(400, 'Event name, city, and venue are required.')
 
-    assessment = evaluate_event_risk(payload)
+    try:
+        assessment = evaluate_event_risk(data)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
     eid = uuid.uuid4().hex[:12]
     now = time.time()
-    actor, role = _actor(x_operator_name, x_operator_role)
     with get_db() as c:
         c.execute(
             '''INSERT INTO events (
@@ -169,26 +248,26 @@ async def create_event(
             ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
             (
                 eid,
-                name[:120],
-                str(payload.get('event_type', 'concert'))[:40],
-                city[:80],
-                venue[:120],
-                float(payload.get('lat', 26.8467)),
-                float(payload.get('lng', 80.9462)),
-                str(payload.get('event_date', '2026-12-15 18:00'))[:40],
-                float(payload.get('duration_hours', 4.0)),
-                int(payload.get('expected_attendance') or 0),
-                int(payload.get('safe_capacity') or 0),
-                int(payload.get('entry_gates') or 0),
-                int(payload.get('exit_gates') or 0),
-                int(payload.get('narrow_passages') or 0),
-                int(payload.get('trained_staff') or 0),
-                int(payload.get('medical_facilities') or 0),
-                int(payload.get('emergency_services_nearby') if payload.get('emergency_services_nearby') is not None else 1),
-                str(payload.get('weather', 'moderate'))[:30],
-                str(payload.get('traffic', 'moderate'))[:30],
-                int(payload.get('simultaneous_events') or 0),
-                int(payload.get('historical_incidents') or 0),
+                name,
+                data['event_type'],
+                city,
+                venue,
+                data['lat'],
+                data['lng'],
+                data['event_date'],
+                data['duration_hours'],
+                data['expected_attendance'] if data['expected_attendance'] is not None else 0,
+                data['safe_capacity'] if data['safe_capacity'] is not None else 0,
+                data['entry_gates'] if data['entry_gates'] is not None else 0,
+                data['exit_gates'] if data['exit_gates'] is not None else 0,
+                data['narrow_passages'] or 0,
+                data['trained_staff'] if data['trained_staff'] is not None else 0,
+                data['medical_facilities'] or 0,
+                data['emergency_services_nearby'] if data['emergency_services_nearby'] is not None else 1,
+                data['weather'],
+                data['traffic'],
+                data['simultaneous_events'] or 0,
+                data['historical_incidents'] or 0,
                 assessment['score'],
                 assessment['category'],
                 assessment['confidence'],
@@ -196,7 +275,7 @@ async def create_event(
                 json.dumps(assessment['recommendations']),
                 json.dumps(assessment['missing_fields']),
                 1 if assessment['score'] >= 70 else 0,
-                str(payload.get('status', 'upcoming'))[:20],
+                data['status'],
                 'OPERATOR ENTRY',
                 now,
             ),
@@ -209,12 +288,13 @@ async def create_event(
 @app.post('/api/events/{event_id}/monitor')
 async def toggle_event_monitoring(
     event_id: str,
-    payload: Dict[str, Any],
+    payload: MonitorToggleRequest,
     x_operator_name: Optional[str] = Header(default=None),
     x_operator_role: Optional[str] = Header(default=None),
 ):
-    enabled = 1 if payload.get('enabled', True) else 0
     actor, role = _actor(x_operator_name, x_operator_role)
+    _require_role(role, {'Admin', 'Control Room Operator', 'Event Organiser'}, 'toggle enhanced monitoring')
+    enabled = 1 if payload.enabled else 0
     with get_db() as c:
         row = c.execute('SELECT name FROM events WHERE id=?', (event_id,)).fetchone()
         if not row:
@@ -231,6 +311,7 @@ async def delete_event(
     x_operator_role: Optional[str] = Header(default=None),
 ):
     actor, role = _actor(x_operator_name, x_operator_role)
+    _require_role(role, {'Admin', 'Control Room Operator'}, 'delete events')
     with get_db() as c:
         row = c.execute('SELECT name FROM events WHERE id=?', (event_id,)).fetchone()
         if not row:
@@ -242,8 +323,11 @@ async def delete_event(
 
 @app.post('/api/risk/evaluate')
 @app.post('/api/risk/simulate')
-async def simulate_risk(payload: Dict[str, Any]):
-    return evaluate_event_risk(payload)
+async def simulate_risk(payload: RiskInput):
+    try:
+        return evaluate_event_risk(payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -280,34 +364,38 @@ async def get_radar():
 
 @app.post('/api/radar/watch')
 async def create_radar_watch(
-    payload: Dict[str, Any],
+    payload: RadarWatchRequest,
     x_operator_name: Optional[str] = Header(default=None),
     x_operator_role: Optional[str] = Header(default=None),
 ):
-    title = str(payload.get('title', '')).strip() or 'Enhanced Monitoring Watch'
-    city = str(payload.get('city', 'Lucknow')).strip()
-    lat = float(payload.get('lat', 26.8467))
-    lng = float(payload.get('lng', 80.9462))
-    radius_km = float(payload.get('radius_km', 3.5))
-    start_window = str(payload.get('start_window', '2026-12-12 16:00'))
-    end_window = str(payload.get('end_window', '2026-12-12 23:59'))
-    reason = str(payload.get('reason', 'Elevated regional crowd density forecast'))
     actor, role = _actor(x_operator_name, x_operator_role)
+    _require_role(role, {'Admin', 'Control Room Operator', 'Event Organiser'}, 'activate regional radar watches')
     wid = uuid.uuid4().hex[:10]
     with get_db() as c:
         c.execute(
             'INSERT INTO radar_watches VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
-            (wid, title, city, lat, lng, radius_km, start_window, end_window, reason, 1, actor, time.time()),
+            (
+                wid, payload.title.strip(), payload.city.strip(), payload.lat, payload.lng,
+                payload.radius_km, payload.start_window, payload.end_window, payload.reason,
+                1, actor, time.time(),
+            ),
         )
-        log_audit(c, actor, role, 'ACTIVATE_RADAR_WATCH', title, f'{city} ({radius_km} km)')
+        log_audit(c, actor, role, 'ACTIVATE_RADAR_WATCH', payload.title, f'{payload.city} ({payload.radius_km} km)')
         row = c.execute('SELECT * FROM radar_watches WHERE id=?', (wid,)).fetchone()
     return dict(row)
 
 
 @app.delete('/api/radar/watch/{watch_id}')
-async def deactivate_radar_watch(watch_id: str):
+async def deactivate_radar_watch(
+    watch_id: str,
+    x_operator_name: Optional[str] = Header(default=None),
+    x_operator_role: Optional[str] = Header(default=None),
+):
+    actor, role = _actor(x_operator_name, x_operator_role)
+    _require_role(role, {'Admin', 'Control Room Operator'}, 'deactivate regional radar watches')
     with get_db() as c:
         c.execute('UPDATE radar_watches SET active=0 WHERE id=?', (watch_id,))
+        log_audit(c, actor, role, 'DEACTIVATE_RADAR_WATCH', watch_id, '')
     return {'deactivated': True}
 
 
@@ -329,20 +417,21 @@ async def activate_scenario(
     if name not in SCENARIO_META:
         raise HTTPException(404, 'Unknown demo scenario')
     result = simulator.set_scenario(name)
+    meta = SCENARIO_META[name]
     actor, role = _actor(x_operator_name, x_operator_role)
     with get_db() as c:
-        log_audit(c, actor, role, 'ACTIVATE_DEMO_SCENARIO', SCENARIO_META[name]['label'], 'DEMO DATA simulation mode')
+        log_audit(c, actor, role, 'ACTIVATE_DEMO_SCENARIO', meta['label'], 'DEMO DATA simulation mode')
         for al in result['alerts']:
             existing = c.execute('SELECT id FROM alerts WHERE id=? AND resolved=0', (al['id'],)).fetchone()
             if not existing:
                 c.execute(
                     '''INSERT OR REPLACE INTO alerts (
-                        id, zone, zone_name, source, data_source, confidence, severity,
+                        id, event_id, zone, zone_name, source, data_source, confidence, severity,
                         explanation, recommended_action, activated, occupancy, peak, config,
                         acknowledged, resolved
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,0)''',
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0)''',
                     (
-                        al['id'], al['zone'], al['zone_name'], f'demo:{name}', 'DEMO DATA',
+                        al['id'], meta['event_id'], al['zone'], al['zone_name'], f'demo:{name}', 'DEMO DATA',
                         0.92, al['severity'], al['explanation'], al['recommended_action'],
                         time.time(), al['occupancy'], al['occupancy'], json.dumps({'mode': 'demo'}),
                     ),
@@ -410,7 +499,13 @@ async def zones(source: str):
 
 
 @app.put('/api/zones')
-async def save_zones(payload: dict):
+async def save_zones(
+    payload: dict,
+    x_operator_name: Optional[str] = Header(default=None),
+    x_operator_role: Optional[str] = Header(default=None),
+):
+    actor, role = _actor(x_operator_name, x_operator_role)
+    _require_role(role, {'Admin', 'Control Room Operator', 'Event Organiser'}, 'configure monitoring zones')
     source = str(payload.get('source', ''))
     zlist = payload.get('zones', [])
     if not source or len(source) > 120 or not isinstance(zlist, list) or len(zlist) > 30:
@@ -418,22 +513,30 @@ async def save_zones(payload: dict):
     with get_db() as c:
         c.execute('DELETE FROM zones WHERE source=?', (source,))
         for z in zlist:
-            if not valid_polygon(z.get('polygon')):
+            if not isinstance(z, dict) or not valid_polygon(z.get('polygon')):
                 raise HTTPException(400, 'Zone polygons need three or more valid, non-crossing points in normalized coordinates.')
-            w, a, d, r = z.get('warning', 3), z.get('alert', 4), z.get('duration', 5), z.get('recovery', 5)
-            if not valid_thresholds(w, a, d, r):
-                raise HTTPException(400, 'Thresholds must be positive, alert must exceed warning, and durations must be 0.1–3600 seconds.')
+            try:
+                w = int(z.get('warning', 3))
+                a = int(z.get('alert', 4))
+                d = float(z.get('duration', 5))
+                r = float(z.get('recovery', 5))
+                area_sqm = float(z.get('area_sqm', 0) or 0)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(400, 'Zone thresholds and area_sqm must be valid numbers.') from exc
+            if not valid_thresholds(w, a, d, r) or area_sqm < 0 or area_sqm > 1000000:
+                raise HTTPException(400, 'Thresholds must be positive, alert must exceed warning, and area_sqm must be >= 0.')
             c.execute(
-                'INSERT INTO zones VALUES(?,?,?,?,?,?,?,?)',
-                (z.get('id') or uuid.uuid4().hex, source, str(z.get('name', 'Zone'))[:80], json.dumps(z['polygon']), w, a, float(d), float(r)),
+                'INSERT INTO zones (id, source, name, polygon, warning, alert, duration, recovery, area_sqm) VALUES(?,?,?,?,?,?,?,?,?)',
+                (z.get('id') or uuid.uuid4().hex, source, str(z.get('name', 'Zone'))[:80], json.dumps(z['polygon']), w, a, d, r, area_sqm),
             )
+        log_audit(c, actor, role, 'SAVE_ZONES', source, f'{len(zlist)} zone(s)')
     return {'saved': len(zlist)}
 
 
 @app.get('/api/alerts')
 async def alerts():
     with get_db() as c:
-        return [dict(x) for x in c.execute('SELECT * FROM alerts ORDER BY activated DESC LIMIT 500')]
+        return [dict(x) for x in c.execute('SELECT * FROM alerts ORDER BY activated DESC LIMIT 500').fetchall()]
 
 
 @app.post('/api/alerts/{alert_id}/acknowledge')
@@ -443,6 +546,7 @@ async def acknowledge(
     x_operator_role: Optional[str] = Header(default=None),
 ):
     actor, role = _actor(x_operator_name, x_operator_role)
+    _require_role(role, {'Admin', 'Control Room Operator'}, 'acknowledge alerts')
     with get_db() as c:
         cur = c.execute(
             'UPDATE alerts SET acknowledged=1, acknowledged_by=?, acknowledged_at=? WHERE id=?',
@@ -461,6 +565,7 @@ async def resolve_alert(
     x_operator_role: Optional[str] = Header(default=None),
 ):
     actor, role = _actor(x_operator_name, x_operator_role)
+    _require_role(role, {'Admin', 'Control Room Operator'}, 'resolve alerts')
     with get_db() as c:
         cur = c.execute(
             'UPDATE alerts SET resolved=1, resolved_by=?, resolved_at=? WHERE id=?',
@@ -476,12 +581,12 @@ async def resolve_alert(
 async def export_alerts():
     with get_db() as c:
         rows = c.execute(
-            'SELECT id,zone_name,source,data_source,severity,activated,media_time,occupancy,peak,acknowledged,acknowledged_by,resolved,resolved_by FROM alerts ORDER BY activated DESC'
+            'SELECT id,event_id,zone_name,source,data_source,severity,activated,media_time,occupancy,peak,acknowledged,acknowledged_by,resolved,resolved_by FROM alerts ORDER BY activated DESC'
         ).fetchall()
     s = io.StringIO()
     w = csv.writer(s)
     cols = rows[0].keys() if rows else [
-        'id', 'zone_name', 'source', 'data_source', 'severity', 'activated',
+        'id', 'event_id', 'zone_name', 'source', 'data_source', 'severity', 'activated',
         'media_time', 'occupancy', 'peak', 'acknowledged', 'acknowledged_by', 'resolved', 'resolved_by',
     ]
     w.writerow(cols)
@@ -494,7 +599,13 @@ async def export_alerts():
 
 
 @app.delete('/api/sessions/{sid}')
-async def delete_session(sid: str):
+async def delete_session(
+    sid: str,
+    x_operator_name: Optional[str] = Header(default=None),
+    x_operator_role: Optional[str] = Header(default=None),
+):
+    actor, role = _actor(x_operator_name, x_operator_role)
+    _require_role(role, {'Admin', 'Control Room Operator'}, 'delete monitoring sessions')
     with get_db() as c:
         if sid == 'null':
             sid_row = c.execute('SELECT id FROM sessions ORDER BY started DESC LIMIT 1').fetchone()
@@ -512,6 +623,7 @@ async def delete_session(sid: str):
             if source.startswith('video:') and source[6:].isalnum():
                 (DATA / (source[6:] + '.mp4')).unlink(missing_ok=True)
         c.execute('DELETE FROM sessions WHERE id=?', (sid,))
+        log_audit(c, actor, role, 'DELETE_SESSION', sid, '')
     return {'deleted': True}
 
 
@@ -527,25 +639,23 @@ async def list_advisories():
 
 @app.post('/api/advisories/generate')
 async def generate_advisory(
-    payload: Dict[str, Any],
+    payload: AdvisoryGenerateRequest,
     x_operator_name: Optional[str] = Header(default=None),
     x_operator_role: Optional[str] = Header(default=None),
 ):
-    event_name = str(payload.get('event_name', 'Public Venue'))
-    zone_name = str(payload.get('zone_name', 'Main Concourse'))
-    severity = str(payload.get('severity', 'warning'))
-    gen = generate_bilingual_advisory(event_name, zone_name, severity)
-    aid = uuid.uuid4().hex[:10]
     actor, role = _actor(x_operator_name, x_operator_role)
+    _require_role(role, {'Admin', 'Control Room Operator', 'Event Organiser'}, 'generate advisory drafts')
+    gen = generate_bilingual_advisory(payload.event_name, payload.zone_name, payload.severity)
+    aid = uuid.uuid4().hex[:10]
     with get_db() as c:
         c.execute(
             'INSERT INTO advisories VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (
-                aid, payload.get('event_id', ''), event_name, zone_name, gen['severity'],
+                aid, payload.event_id, payload.event_name, payload.zone_name, gen['severity'],
                 gen['message_en'], gen['message_hi'], 'draft', actor, None, None, None, time.time(),
             ),
         )
-        log_audit(c, actor, role, 'GENERATE_ADVISORY_DRAFT', event_name, f'{zone_name} ({severity})')
+        log_audit(c, actor, role, 'GENERATE_ADVISORY_DRAFT', payload.event_name, f'{payload.zone_name} ({payload.severity})')
         row = c.execute('SELECT * FROM advisories WHERE id=?', (aid,)).fetchone()
     return dict(row)
 
@@ -557,8 +667,7 @@ async def approve_advisory(
     x_operator_role: Optional[str] = Header(default=None),
 ):
     actor, role = _actor(x_operator_name, x_operator_role)
-    if role == 'Viewer / Judge':
-        raise HTTPException(403, 'Viewer role cannot approve public advisories.')
+    _require_role(role, {'Admin', 'Control Room Operator'}, 'approve public advisories')
     with get_db() as c:
         cur = c.execute(
             "UPDATE advisories SET status='approved', approved_by=?, approved_at=? WHERE id=?",
@@ -577,6 +686,7 @@ async def publish_advisory(
     x_operator_role: Optional[str] = Header(default=None),
 ):
     actor, role = _actor(x_operator_name, x_operator_role)
+    _require_role(role, {'Admin', 'Control Room Operator'}, 'publish public advisories')
     with get_db() as c:
         row = c.execute('SELECT status FROM advisories WHERE id=?', (adv_id,)).fetchone()
         if not row:
@@ -589,7 +699,7 @@ async def publish_advisory(
 
 
 # ---------------------------------------------------------------------------
-# Post-Event Reports, Audit Logs & Settings
+# Post-Event Reports (Strictly Scoped to Selected Event), Audit Logs & Settings
 # ---------------------------------------------------------------------------
 
 @app.get('/api/reports/{event_id}')
@@ -599,16 +709,51 @@ async def get_event_report(event_id: str):
         if not ev:
             raise HTTPException(404, 'Event not found')
         event_data = _parse_event_row(ev)
-        history = [dict(r) for r in c.execute('SELECT * FROM density_history WHERE event_id=? ORDER BY timestamp ASC', (event_id,)).fetchall()]
-        if not history:
-            history = [dict(r) for r in c.execute('SELECT * FROM density_history ORDER BY timestamp ASC LIMIT 40').fetchall()]
-        alerts_rows = [dict(r) for r in c.execute('SELECT * FROM alerts ORDER BY activated DESC LIMIT 30').fetchall()]
+        history = [
+            dict(r)
+            for r in c.execute(
+                'SELECT * FROM density_history WHERE event_id=? ORDER BY timestamp ASC',
+                (event_id,),
+            ).fetchall()
+        ]
+        alerts_rows = [
+            dict(r)
+            for r in c.execute(
+                'SELECT * FROM alerts WHERE event_id=? ORDER BY activated DESC LIMIT 100',
+                (event_id,),
+            ).fetchall()
+        ]
 
     peak_occ = max((h['occupancy'] for h in history), default=0)
-    avg_occ = round(sum(h['occupancy'] for h in history) / max(len(history), 1), 1)
+    avg_occ = round(sum(h['occupancy'] for h in history) / len(history), 1) if history else 0.0
     congested = sorted({h['zone_name'] for h in history if h['density_ratio'] >= 0.7})
+    has_telemetry = bool(history or alerts_rows)
+
+    learnings: List[str] = []
+    if not has_telemetry:
+        learnings.append(
+            'No live or simulated monitoring telemetry has been recorded for this event yet; run monitoring to populate observed zone findings.'
+        )
+    else:
+        if congested:
+            learnings.append(
+                f"Observed high density (>=70% threshold) in: {', '.join(congested)}. Prioritize gate pacing and steward coverage at these locations."
+            )
+        else:
+            learnings.append(
+                f"Recorded peak zone occupancy of {peak_occ} across {len(history)} observation(s) without sustained high-density saturation."
+            )
+        if alerts_rows:
+            unacked = sum(1 for a in alerts_rows if not a['acknowledged'])
+            learnings.append(
+                f"{len(alerts_rows)} incident alert(s) logged ({len(alerts_rows) - unacked} acknowledged, {sum(1 for a in alerts_rows if a['resolved'])} resolved)."
+            )
+    for rec in (event_data.get('recommendations') or [])[:2]:
+        learnings.append(f'Pre-event readiness note: {rec}')
+
     return {
         'event': event_data,
+        'has_telemetry': has_telemetry,
         'summary': {
             'peak_observed_occupancy': peak_occ,
             'average_zone_occupancy': avg_occ,
@@ -619,11 +764,7 @@ async def get_event_report(event_id: str):
         },
         'density_trends': history,
         'alerts': alerts_rows,
-        'learnings': [
-            'Staggered gate opening reduced peak concourse queue dwell time in post-event review.',
-            'Deploy temporary directional signage 150m ahead of narrow passages during egress.',
-            'Pre-approve bilingual advisories before peak arrival windows to speed operator response.',
-        ],
+        'learnings': learnings,
     }
 
 
@@ -647,6 +788,7 @@ async def update_settings(
     x_operator_role: Optional[str] = Header(default=None),
 ):
     actor, role = _actor(x_operator_name, x_operator_role)
+    _require_role(role, {'Admin'}, 'update system settings')
     with get_db() as c:
         for k, v in payload.items():
             c.execute('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', (str(k)[:60], str(v)[:200]))
@@ -691,6 +833,12 @@ async def infer(image, conf: float):
         return await loop.run_in_executor(None, run)
 
 
+def _derive_cv_severity(count: int, alert_thr: int, unusual_movement: bool) -> str:
+    if unusual_movement or count >= max(alert_thr + 2, int(alert_thr * 1.5)):
+        return 'critical'
+    return 'warning'
+
+
 @app.websocket('/ws/frames')
 async def frames(ws: WebSocket):
     await ws.accept()
@@ -698,13 +846,16 @@ async def frames(ws: WebSocket):
     try:
         while True:
             msg = await ws.receive_json()
+            if not isinstance(msg, dict):
+                continue
             if msg.get('type') == 'start':
                 sid = msg.get('session') or uuid.uuid4().hex
                 source = str(msg.get('source', ''))[:120]
+                event_id = str(msg.get('eventId', ''))[:40]
                 if any(k != sid for k in sessions):
                     await ws.send_json({'type': 'error', 'message': 'Inference capacity is in use. Stop the active analysis session first.'})
                     continue
-                sessions[sid] = {'source': source, 'zones': {}, 'last': time.monotonic(), 'prev_gray': None}
+                sessions[sid] = {'source': source, 'event_id': event_id, 'zones': {}, 'last': time.monotonic(), 'prev_gray': None}
                 if model is not None and getattr(model, 'predictor', None) is not None:
                     try:
                         for tracker in model.predictor.trackers:
@@ -730,11 +881,16 @@ async def frames(ws: WebSocket):
             fid = msg.get('frameId')
             started = time.perf_counter()
             try:
-                raw = base64.b64decode(msg['image'].split(',', 1)[-1])
+                raw_img = msg.get('image')
+                if not isinstance(raw_img, str) or not raw_img:
+                    raise ValueError('Missing frame image')
+                raw = base64.b64decode(raw_img.split(',', 1)[-1])
                 im = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
                 if im is None:
                     raise ValueError('Invalid frame image')
-                boxes = await infer(im, float(msg.get('confidence', 0.35)))
+                conf = float(msg.get('confidence', 0.35))
+                conf = max(0.05, min(0.95, conf))
+                boxes = await infer(im, conf)
                 gray_small = cv2.resize(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY), (320, 180))
                 flow_metrics = compute_optical_flow_metrics(s.get('prev_gray'), gray_small)
                 s['prev_gray'] = gray_small
@@ -743,16 +899,32 @@ async def frames(ws: WebSocket):
                 continue
 
             elapsed = time.perf_counter() - started
-            media_time = float(msg['mediaTime']) if msg.get('mediaTime') is not None else None
+            try:
+                media_time = float(msg['mediaTime']) if msg.get('mediaTime') is not None else None
+            except (TypeError, ValueError):
+                media_time = None
             now = media_time if media_time is not None else time.monotonic()
-            zlist = msg.get('zones', [])
+
+            raw_zones = msg.get('zones', [])
+            zlist = raw_zones if isinstance(raw_zones, list) else []
             results = []
             for z in zlist:
-                zid = z['id']
-                mon = s['zones'].setdefault(
-                    zid,
-                    ZoneMonitor(z.get('warning', 3), z.get('alert', 4), z.get('duration', 5), z.get('recovery', 5)),
-                )
+                if not isinstance(z, dict) or not z.get('id') or not valid_polygon(z.get('polygon')):
+                    continue
+                zid = str(z['id'])[:64]
+                zname = str(z.get('name') or 'Zone')[:80]
+                try:
+                    w_thr = int(z.get('warning', 3))
+                    a_thr = int(z.get('alert', 4))
+                    dur = float(z.get('duration', 5))
+                    rec_dur = float(z.get('recovery', 5))
+                    area_sqm = float(z.get('area_sqm', 0) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if not valid_thresholds(w_thr, a_thr, dur, rec_dur):
+                    continue
+
+                mon = s['zones'].setdefault(zid, ZoneMonitor(w_thr, a_thr, dur, rec_dur))
                 count = sum(
                     1
                     for b in boxes
@@ -761,33 +933,38 @@ async def frames(ws: WebSocket):
                         [(x * im.shape[1], y * im.shape[0]) for x, y in z['polygon']],
                     )
                 )
+                density_per_sqm = round(count / area_sqm, 2) if area_sqm > 0 else None
                 state = mon.update(count, now)
                 if state['created']:
                     aid = uuid.uuid4().hex
                     snap = SNAP_DIR / (aid + '.jpg')
                     cv2.imwrite(str(snap), im)
                     avg_conf = round(sum(b['confidence'] for b in boxes) / max(len(boxes), 1), 2) if boxes else 0.85
-                    expl = f"Sustained occupancy of {count} people in {z['name']} (threshold {z.get('alert', 4)} for {z.get('duration', 5)}s)."
-                    rec = 'Review zone video feed, pace incoming foot traffic, and dispatch venue stewards if needed.'
+                    sev = _derive_cv_severity(count, a_thr, flow_metrics['unusual_movement'])
+                    density_note = f' (~{density_per_sqm} people/m²)' if density_per_sqm is not None else ''
+                    expl = f"Sustained occupancy of {count} people{density_note} in {zname} (threshold {a_thr} for {dur}s)."
+                    rec_action = 'Review zone video feed, pace incoming foot traffic, and dispatch venue stewards if needed.'
                     with get_db() as c:
                         c.execute(
                             '''INSERT INTO alerts(
-                                id, zone, zone_name, source, data_source, confidence, severity,
+                                id, event_id, zone, zone_name, source, data_source, confidence, severity,
                                 explanation, recommended_action, activated, media_time, occupancy, peak, config, snapshot
-                            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                             (
-                                aid, zid, z['name'], s['source'], 'REAL CV', avg_conf, 'critical',
-                                expl, rec, time.time(), media_time, count, mon.peak,
-                                json.dumps({k: z[k] for k in ('warning', 'alert', 'duration', 'recovery')}),
+                                aid, s['event_id'], zid, zname, s['source'], 'REAL CV', avg_conf, sev,
+                                expl, rec_action, time.time(), media_time, count, mon.peak,
+                                json.dumps({'warning': w_thr, 'alert': a_thr, 'duration': dur, 'recovery': rec_dur, 'area_sqm': area_sqm}),
                                 snap.name,
                             ),
                         )
                     state['alertId'] = aid
+                    state['severity'] = sev
                 elif mon.incident_open:
+                    sev = _derive_cv_severity(count, a_thr, flow_metrics['unusual_movement'])
                     with get_db() as c:
                         c.execute(
-                            'UPDATE alerts SET peak=MAX(peak,?) WHERE zone=? AND source=? AND resolved=0',
-                            (mon.peak, zid, s['source']),
+                            "UPDATE alerts SET peak=MAX(peak,?), severity=CASE WHEN ?='critical' THEN 'critical' ELSE severity END WHERE zone=? AND source=? AND resolved=0",
+                            (mon.peak, sev, zid, s['source']),
                         )
                 if state['resolved']:
                     with get_db() as c:
@@ -795,13 +972,14 @@ async def frames(ws: WebSocket):
                             'UPDATE alerts SET resolved=1, resolved_at=? WHERE zone=? AND source=? AND resolved=0',
                             (time.time(), zid, s['source']),
                         )
-                results.append({'id': zid, 'count': count, **state})
+                results.append({'id': zid, 'count': count, 'density_per_sqm': density_per_sqm, **state})
 
             fps = 1 / max(elapsed, 1e-6)
             s['last'] = time.monotonic()
             await ws.send_json({
                 'type': 'result',
                 'frameId': fid,
+                'mediaTime': media_time,
                 'width': im.shape[1],
                 'height': im.shape[0],
                 'boxes': boxes,

@@ -1,0 +1,75 @@
+/* CrowdGuard control room system */
+:root {
+  color-scheme: dark;
+  font-family: 'DM Sans', sans-serif;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  --page: #0b0d14;
+  --sidebar: #07080d;
+  --surface: #11141c;
+  --raised: #1a1e28;
+  --line: rgba(238, 240, 245, .09);
+  --ink: #eef0f5;
+  --secondary: #a3a9b8;
+  --muted: #8992a4;
+  --accent: #46b8c0;
+  --accent-ink: #071316;
+  --ease-control: cubic-bezier(.22, 1, .36, 1);
+}
+
+html, body, #root { min-height: 100%; }
+body { background: var(--page); color: var(--ink); }
+button, input, select, textarea { font: inherit; }
+button, a, select, input { transition: color 140ms var(--ease-control), background-color 140ms var(--ease-control), border-color 140ms var(--ease-control); }
+:focus-visible { outline: 2px solid #78d2d5; outline-offset: 2px; }
+
+.app-shell { background: var(--page) !important; color: var(--ink) !important; }
+.app-shell > header { background: var(--sidebar) !important; border-color: var(--line) !important; backdrop-filter: none !important; }
+.app-shell > header .w-9 { background: transparent !important; border-color: var(--line) !important; color: var(--accent) !important; border-radius: 8px !important; }
+.app-shell aside { background: var(--sidebar) !important; border-color: var(--line) !important; padding: 16px 12px !important; }
+.app-shell aside button { min-height: 36px; padding: 8px 10px !important; border-radius: 8px !important; color: var(--secondary) !important; font-size: 13px !important; }
+.app-shell aside button:hover { background: var(--raised) !important; }
+.app-shell aside button.bg-cyan-500\/15 { background: #18252a !important; color: var(--ink) !important; border-color: rgba(70,184,192,.24) !important; box-shadow: inset 2px 0 0 var(--accent); }
+.app-shell aside button span:last-child { font-size: 10px !important; color: var(--muted) !important; }
+.app-main { padding: 28px 32px !important; }
+
+/* Bring repeated utility colors onto one neutral ramp across all pages. */
+[class~="bg-[#060d16]"], [class~="bg-[#07111c]"], [class~="bg-[#08111c]"], [class~="bg-[#09131f]"], [class~="bg-[#0d1925]"], [class~="bg-slate-900"], [class~="bg-slate-800"] { background-color: var(--surface) !important; }
+[class*="border-slate-800"], [class*="border-slate-700"] { border-color: var(--line) !important; }
+[class*="text-white"] { color: var(--ink) !important; }
+[class*="text-slate-300"], [class*="text-slate-200"] { color: var(--secondary) !important; }
+[class*="text-slate-400"], [class*="text-slate-500"] { color: var(--muted) !important; }
+[class*="bg-gradient-to-"], [class*="from-[#"], [class*="via-[#"], [class*="to-[#"] { background-image: none !important; }
+.overview-hero { border-color: var(--line) !important; }
+.overview-kpis svg { color: var(--muted) !important; }
+.risk-scale { position: relative; display: block; width: 84px; height: 4px; flex: none; overflow: visible; background: #292e38; border-radius: 2px; }
+.risk-fill { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
+.risk-fill.is-high { background: #d8a44c; }
+.risk-threshold { position: absolute; top: -3px; left: 60%; height: 10px; width: 1px; background: #e7e9ed; opacity: .8; }
+.app-main h1 { color: var(--ink); font: 500 30px/1.2 'DM Sans', sans-serif; letter-spacing: 0; }
+.app-main h2, .app-main h3 { letter-spacing: 0; }
+.app-main [class*="text-[9px]"], .app-main [class*="text-[10px]"] { font-size: 11px !important; line-height: 1.4; }
+.app-main [class*="text-[11px]"] { font-size: 12px !important; line-height: 1.45; }
+.app-main .rounded-xl { border-radius: 12px; }
+.app-main .rounded-lg { border-radius: 8px; }
+.app-main input, .app-main select, .app-shell select { background-color: var(--raised) !important; border-color: var(--line) !important; color: var(--ink) !important; border-radius: 8px !important; }
+.app-main button[class*="bg-cyan-600"] { background: var(--accent) !important; border-color: var(--accent) !important; color: var(--accent-ink) !important; }
+.app-main button[class*="bg-cyan-600"]:hover { background: #61c9cf !important; }
+.app-main button[class*="hover:bg-slate-700"], .app-main button[class*="bg-slate-800"] { background: var(--raised) !important; border-color: var(--line) !important; }
+.app-main button[class*="transition"] { transition-property: color, background-color, border-color, opacity !important; }
+.app-main [class*="shadow-"] { box-shadow: none !important; }
+.app-main .font-mono { font-variant-numeric: tabular-nums; }
+
+/* Live monitoring retains the camera feed and map as its visual focus. */
+.panel, .video-card { background: var(--surface); border-color: var(--line); border-radius: 12px; }
+.topbar { background: var(--sidebar); border-color: var(--line); backdrop-filter: none; }
+.feed { background: #080a0e; }
+.cardhead, .panelhead, .feed-footer { border-color: var(--line); }
+.btn { border-color: var(--line); background: var(--raised); border-radius: 8px; transition: color 140ms var(--ease-control), background-color 140ms var(--ease-control), border-color 140ms var(--ease-control); }
+.btn:hover { filter: none; background: #252b37; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.occupancy-card, .incident-stats div { background: var(--raised); border-color: var(--line); }
+
+@media (max-width: 830px) { .app-main { padding: 20px 16px !important; } }
+@media (max-width: 560px) { .risk-scale { display: none; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; } }

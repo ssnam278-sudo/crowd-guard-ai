@@ -6,6 +6,7 @@ import { AlertItem } from '../types';
 export default function AlertManagement() {
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [filter, setFilter] = useState<'all' | 'active' | 'unacknowledged'>('all');
+  const [error, setError] = useState('');
 
   const load = async () => {
     const list = await apiFetch<AlertItem[]>('/alerts');
@@ -19,13 +20,23 @@ export default function AlertManagement() {
   }, []);
 
   const acknowledge = async (id: string) => {
-    await apiFetch(`/alerts/${id}/acknowledge`, { method: 'POST' });
-    load();
+    setError('');
+    try {
+      await apiFetch(`/alerts/${id}/acknowledge`, { method: 'POST' });
+      load();
+    } catch (err: any) {
+      setError(err.message);
+    }
   };
 
   const resolve = async (id: string) => {
-    await apiFetch(`/alerts/${id}/resolve`, { method: 'POST' });
-    load();
+    setError('');
+    try {
+      await apiFetch(`/alerts/${id}/resolve`, { method: 'POST' });
+      load();
+    } catch (err: any) {
+      setError(err.message);
+    }
   };
 
   const visible = alerts.filter((a) =>
@@ -34,6 +45,9 @@ export default function AlertManagement() {
 
   return (
     <div className="space-y-5">
+      {error && (
+        <div className="p-3 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs">{error}</div>
+      )}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-white">Alert Management & Operator Response</h1>

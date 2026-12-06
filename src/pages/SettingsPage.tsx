@@ -11,15 +11,21 @@ interface Props {
 export default function SettingsPage({ role, onChangeRole }: Props) {
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [saved, setSaved] = useState(false);
+  const [error, setError] = useState('');
 
   useEffect(() => {
     apiFetch<Record<string, string>>('/settings').then(setSettings);
   }, []);
 
   const save = async () => {
-    await apiFetch('/settings', { method: 'PUT', body: JSON.stringify(settings) });
-    setSaved(true);
-    setTimeout(() => setSaved(false), 2000);
+    setError('');
+    try {
+      await apiFetch('/settings', { method: 'PUT', body: JSON.stringify(settings) });
+      setSaved(true);
+      setTimeout(() => setSaved(false), 2000);
+    } catch (err: any) {
+      setError(err.message);
+    }
   };
 
   return (
@@ -30,6 +36,9 @@ export default function SettingsPage({ role, onChangeRole }: Props) {
           Configure demo thresholds, operator permissions, data retention, and privacy-preserving safeguards.
         </p>
       </div>
+      {error && (
+        <div className="p-3 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs">{error}</div>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
         <div className="rounded-xl border border-slate-800 bg-[#0d1925] p-5 space-y-4 text-xs">

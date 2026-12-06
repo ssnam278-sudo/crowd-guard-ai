@@ -79,7 +79,12 @@ class ZoneMonitor:
 
 
 def compute_optical_flow_metrics(prev_gray, curr_gray):
-    """Compute mean motion magnitude and directional turbulence using Farneback optical flow."""
+    """Compute mean motion magnitude and axial directional turbulence via Farneback optical flow.
+
+    Uses doubled-angle (nematic/axial) coherence R_axial = |mean(exp(i*2*theta))| so that
+    normal two-way corridor foot traffic (theta and theta + pi) scores low turbulence,
+    whereas chaotic multi-directional scattering scores high turbulence.
+    """
     import cv2
     import numpy as np
     if prev_gray is None or curr_gray is None or prev_gray.shape != curr_gray.shape:
@@ -89,16 +94,14 @@ def compute_optical_flow_metrics(prev_gray, curr_gray):
     )
     mag, ang = cv2.cartToPolar(flow[..., 0], flow[..., 1])
     mean_speed = float(np.mean(mag))
-    # Directional dispersion among moving pixels (magnitude > 0.5 px/frame)
     moving = mag > 0.5
     if int(np.sum(moving)) < 15:
         turbulence = 0.0
     else:
-        vx = np.cos(ang[moving])
-        vy = np.sin(ang[moving])
-        # Resultant vector length R in [0, 1]; 1 - R is circular variance (turbulence)
-        r_len = float(np.hypot(np.mean(vx), np.mean(vy)))
-        turbulence = round(max(0.0, min(1.0, 1.0 - r_len)), 3)
+        vx2 = np.cos(2.0 * ang[moving])
+        vy2 = np.sin(2.0 * ang[moving])
+        r_axial = float(np.hypot(np.mean(vx2), np.mean(vy2)))
+        turbulence = round(max(0.0, min(1.0, 1.0 - r_axial)), 3)
     return {
         'flow_speed': round(mean_speed, 3),
         'turbulence': turbulence,

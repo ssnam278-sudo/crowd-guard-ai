@@ -31,10 +31,12 @@ def init_db() -> None:
             warning INTEGER,
             alert INTEGER,
             duration REAL,
-            recovery REAL
+            recovery REAL,
+            area_sqm REAL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS alerts (
             id TEXT PRIMARY KEY,
+            event_id TEXT DEFAULT '',
             zone TEXT,
             zone_name TEXT,
             source TEXT,
@@ -149,9 +151,10 @@ def init_db() -> None:
         );
         ''')
 
-        # Migrate older alerts table if columns are missing
+        # Migrate older alerts & zones tables if columns are missing
         cols = {row['name'] for row in c.execute('PRAGMA table_info(alerts)').fetchall()}
         migrations = [
+            ('event_id', "ALTER TABLE alerts ADD COLUMN event_id TEXT DEFAULT ''"),
             ('data_source', "ALTER TABLE alerts ADD COLUMN data_source TEXT DEFAULT 'REAL CV'"),
             ('confidence', 'ALTER TABLE alerts ADD COLUMN confidence REAL DEFAULT 0.85'),
             ('severity', "ALTER TABLE alerts ADD COLUMN severity TEXT DEFAULT 'warning'"),
@@ -164,6 +167,10 @@ def init_db() -> None:
         for col, sql in migrations:
             if col not in cols:
                 c.execute(sql)
+
+        zcols = {row['name'] for row in c.execute('PRAGMA table_info(zones)').fetchall()}
+        if 'area_sqm' not in zcols:
+            c.execute('ALTER TABLE zones ADD COLUMN area_sqm REAL DEFAULT 0')
 
         _seed_defaults(c)
 

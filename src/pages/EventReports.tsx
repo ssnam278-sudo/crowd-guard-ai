@@ -86,17 +86,27 @@ export default function EventReports() {
               <div className="flex items-center gap-2 text-sm font-semibold text-white mb-3">
                 <FileBarChart size={16} className="text-cyan-400" /> Post-Event Crowd Density Trend ({report.event.data_source})
               </div>
-              <div className="h-64">
-                <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={chartData}>
-                    <CartesianGrid stroke="#1b2a38" vertical={false} />
-                    <XAxis dataKey="t" tick={{ fill: '#687b8c', fontSize: 10 }} axisLine={false} tickLine={false} />
-                    <YAxis tick={{ fill: '#687b8c', fontSize: 10 }} axisLine={false} tickLine={false} />
-                    <Tooltip contentStyle={{ background: '#0d1925', border: '1px solid #334155', fontSize: 11 }} />
-                    <Area type="monotone" dataKey="occupancy" stroke="#22d3ee" fill="#22d3ee33" />
-                  </AreaChart>
-                </ResponsiveContainer>
-              </div>
+              {chartData.length === 0 ? (
+                <div className="h-64 flex flex-col items-center justify-center text-center border border-dashed border-slate-800 rounded-lg p-4">
+                  <FileBarChart size={28} className="text-slate-600 mb-2" />
+                  <div className="text-xs font-semibold text-slate-300">No telemetry recorded for this event yet</div>
+                  <p className="text-[11px] text-slate-500 mt-1 max-w-sm">
+                    Density trends appear only after live or simulated monitoring observations are logged for this specific event.
+                  </p>
+                </div>
+              ) : (
+                <div className="h-64">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <AreaChart data={chartData}>
+                      <CartesianGrid stroke="#1b2a38" vertical={false} />
+                      <XAxis dataKey="t" tick={{ fill: '#687b8c', fontSize: 10 }} axisLine={false} tickLine={false} />
+                      <YAxis tick={{ fill: '#687b8c', fontSize: 10 }} axisLine={false} tickLine={false} />
+                      <Tooltip contentStyle={{ background: '#0d1925', border: '1px solid #334155', fontSize: 11 }} />
+                      <Area type="monotone" dataKey="occupancy" stroke="#22d3ee" fill="#22d3ee33" />
+                    </AreaChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
             </div>
 
             <div className="lg:col-span-5 rounded-xl border border-slate-800 bg-[#0d1925] p-5 space-y-3">

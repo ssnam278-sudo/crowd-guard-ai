@@ -69,20 +69,30 @@ export default function EventManagement() {
   };
 
   const toggleMonitor = async (ev: CrowdEvent) => {
-    const next = !ev.enhanced_monitoring;
-    await apiFetch(`/events/${ev.id}/monitor`, {
-      method: 'POST',
-      body: JSON.stringify({ enabled: next }),
-    });
-    setEvents((prev) => prev.map((x) => (x.id === ev.id ? { ...x, enhanced_monitoring: next } : x)));
-    if (selected?.id === ev.id) setSelected({ ...ev, enhanced_monitoring: next });
+    setError('');
+    try {
+      const next = !ev.enhanced_monitoring;
+      await apiFetch(`/events/${ev.id}/monitor`, {
+        method: 'POST',
+        body: JSON.stringify({ enabled: next }),
+      });
+      setEvents((prev) => prev.map((x) => (x.id === ev.id ? { ...x, enhanced_monitoring: next } : x)));
+      if (selected?.id === ev.id) setSelected({ ...ev, enhanced_monitoring: next });
+    } catch (err: any) {
+      setError(err.message);
+    }
   };
 
   const removeEvent = async (id: string) => {
-    await apiFetch(`/events/${id}`, { method: 'DELETE' });
-    const next = events.filter((x) => x.id !== id);
-    setEvents(next);
-    if (selected?.id === id) setSelected(next[0] || null);
+    setError('');
+    try {
+      await apiFetch(`/events/${id}`, { method: 'DELETE' });
+      const next = events.filter((x) => x.id !== id);
+      setEvents(next);
+      if (selected?.id === id) setSelected(next[0] || null);
+    } catch (err: any) {
+      setError(err.message);
+    }
   };
 
   return (

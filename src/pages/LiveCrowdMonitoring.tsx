@@ -47,6 +47,7 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
   const pendingRef = useRef(false);
   const zonesRef = useRef<Zone[]>([]);
   const frameCacheRef = useRef<AnalyzedFrame[]>([]);
+  const sentMediaTimesRef = useRef<Map<number, number>>(new Map());
 
   const [source, setSource] = useState('');
   const [sourceName, setSourceName] = useState('');
@@ -72,6 +73,7 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
   const [drawing, setDrawing] = useState(false);
   const [vertices, setVertices] = useState<number[][]>([]);
   const [zoneName, setZoneName] = useState('Entrance Gate');
+  const [zoneAreaSqm, setZoneAreaSqm] = useState<number>(0);
   const [cvChart, setCvChart] = useState<Array<{ t: string; count: number }>>([]);
   const [rtspUrl, setRtspUrl] = useState('rtsp://127.0.0.1:8554/gate-1');
 
@@ -155,15 +157,18 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
           if (d.flow) setFlowMetrics(d.flow);
           setFps(d.fps);
           setLatency(d.latency);
-          const mediaT = videoRef.current?.currentTime || 0;
+          const sentT = sentMediaTimesRef.current.get(d.frameId);
+          sentMediaTimesRef.current.delete(d.frameId);
+          const mediaT = typeof d.mediaTime === 'number' ? d.mediaTime : (sentT ?? (videoRef.current?.currentTime || 0));
           if (src.startsWith('video:')) {
-            setProcessingTime(mediaT);
+            setProcessingTime((prev) => Math.max(prev, mediaT));
             frameCacheRef.current.push({
               time: mediaT,
               boxes: d.boxes,
               zones: zr,
               flow: d.flow || { flow_speed: 0, turbulence: 0, unusual_movement: false },
             });
+            frameCacheRef.current.sort((a, b) => a.time - b.time);
           }
           setCvChart((c) => [
             ...c.slice(-39),
@@ -279,6 +284,8 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
     if (!c.width) return;
     c.getContext('2d')!.drawImage(el, 0, 0);
     const id = ++fidRef.current;
+    const mediaTime = source.startsWith('video:') ? el.currentTime : null;
+    if (mediaTime !== null) sentMediaTimesRef.current.set(id, mediaTime);
     pendingRef.current = true;
     wsRef.current?.send(
       JSON.stringify({
@@ -286,7 +293,7 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
         frameId: id,
         image: c.toDataURL('image/jpeg', 0.75),
         confidence,
-        mediaTime: source.startsWith('video:') ? el.currentTime : null,
+        mediaTime,
         zones: zonesRef.current,
       })
     );
@@ -300,7 +307,12 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
   // Synchronize overlay when seeking/clicking an incident on uploaded video
   const syncOverlayForTime = (t: number) => {
     setPlaybackTime(t);
-    if (!source.startsWith('video:') || frameCacheRef.current.length === 0) return;
+    if (!source.startsWith('video:')) return;
+    if (frameCacheRef.current.length === 0) {
+      setBoxes([]);
+      setZoneResults({});
+      return;
+    }
     let best = frameCacheRef.current[0];
     let bestDiff = Math.abs(best.time - t);
     for (const f of frameCacheRef.current) {
@@ -310,10 +322,13 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
         bestDiff = diff;
       }
     }
-    if (bestDiff <= 1.2) {
+    if (bestDiff <= 0.45) {
       setBoxes(best.boxes);
       setZoneResults(best.zones);
       setFlowMetrics(best.flow);
+    } else if (!running || analysisPaused) {
+      setBoxes([]);
+      setZoneResults({});
     }
   };
 
@@ -326,9 +341,14 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
   };
 
   const saveZones = async (next: Zone[]) => {
-    setZones(next);
-    if (source) {
-      await apiFetch('/zones', { method: 'PUT', body: JSON.stringify({ source, zones: next }) });
+    setError('');
+    try {
+      if (source) {
+        await apiFetch('/zones', { method: 'PUT', body: JSON.stringify({ source, zones: next }) });
+      }
+      setZones(next);
+    } catch (err: any) {
+      setError(err.message);
     }
   };
 
@@ -348,7 +368,16 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
     }
     const next: Zone[] = [
       ...zones,
-      { id: crypto.randomUUID(), name: zoneName || 'Zone', polygon: vertices, warning: 3, alert: 4, duration: 5, recovery: 5 },
+      {
+        id: crypto.randomUUID(),
+        name: zoneName || 'Zone',
+        polygon: vertices,
+        warning: 3,
+        alert: 4,
+        duration: 5,
+        recovery: 5,
+        area_sqm: zoneAreaSqm > 0 ? zoneAreaSqm : 0,
+      },
     ];
     saveZones(next);
     setDrawing(false);
@@ -573,6 +602,7 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
                   muted
                   onPlay={() => setPlaying(true)}
                   onPause={() => setPlaying(false)}
+                  onSeeked={() => videoRef.current && syncOverlayForTime(videoRef.current.currentTime)}
                   onTimeUpdate={() => videoRef.current && syncOverlayForTime(videoRef.current.currentTime)}
                   className="w-full h-full object-contain"
                 />
@@ -754,12 +784,24 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
 
                 {drawing && (
                   <div className="p-2.5 rounded bg-cyan-950/40 border border-cyan-500/40 space-y-2 text-xs">
-                    <input
-                      value={zoneName}
-                      onChange={(e) => setZoneName(e.target.value)}
-                      className="w-full rounded bg-slate-900 border border-slate-700 px-2 py-1 text-white"
-                      placeholder="Zone name"
-                    />
+                    <div className="grid grid-cols-3 gap-2">
+                      <input
+                        value={zoneName}
+                        onChange={(e) => setZoneName(e.target.value)}
+                        className="col-span-2 rounded bg-slate-900 border border-slate-700 px-2 py-1 text-white"
+                        placeholder="Zone name"
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        step={1}
+                        value={zoneAreaSqm}
+                        onChange={(e) => setZoneAreaSqm(Math.max(0, Number(e.target.value)))}
+                        className="rounded bg-slate-900 border border-slate-700 px-2 py-1 text-white"
+                        placeholder="Area m²"
+                        title="Optional calibrated area in m² for people/m² density"
+                      />
+                    </div>
                     <div className="flex items-center justify-between">
                       <span className="text-cyan-300">{vertices.length} points clicked on video</span>
                       <div className="flex gap-1.5">
@@ -773,12 +815,14 @@ export default function LiveCrowdMonitoring({ activeScenario, onActivateScenario
                 <div className="space-y-2 max-h-48 overflow-y-auto">
                   {zones.map((z) => {
                     const r = zoneResults[z.id];
+                    const density = r?.density_per_sqm ?? (z.area_sqm && z.area_sqm > 0 && typeof r?.count === 'number' ? Number((r.count / z.area_sqm).toFixed(2)) : null);
                     return (
                       <div key={z.id} className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800 flex items-center justify-between text-xs">
                         <div>
                           <b className="text-slate-100">{z.name}</b>
                           <div className="text-[11px] text-slate-400">
                             Warn {z.warning} · Alert {z.alert} · State: {r?.state || 'idle'}
+                            {density !== null ? ` · ${density} ppl/m²` : z.area_sqm ? ` · ${z.area_sqm} m²` : ' · uncalibrated'}
                           </div>
                         </div>
                         <div className="flex items-center gap-2">

@@ -77,6 +77,7 @@ export interface Zone {
   alert: number;
   duration: number;
   recovery: number;
+  area_sqm?: number;
 }
 
 export interface Box {

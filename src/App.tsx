@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Suspense, lazy, useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -15,15 +15,16 @@ import {
 } from 'lucide-react';
 import { apiFetch, setOperatorContext } from './api';
 import { OperatorRole, PageId } from './types';
-import OverviewDashboard from './pages/OverviewDashboard';
-import EventManagement from './pages/EventManagement';
-import RegionalRiskRadar from './pages/RegionalRiskRadar';
-import LiveCrowdMonitoring from './pages/LiveCrowdMonitoring';
-import AlertManagement from './pages/AlertManagement';
-import PreventionRecommendations from './pages/PreventionRecommendations';
-import WhatIfSimulator from './pages/WhatIfSimulator';
-import EventReports from './pages/EventReports';
-import SettingsPage from './pages/SettingsPage';
+
+const OverviewDashboard = lazy(() => import('./pages/OverviewDashboard'));
+const EventManagement = lazy(() => import('./pages/EventManagement'));
+const RegionalRiskRadar = lazy(() => import('./pages/RegionalRiskRadar'));
+const LiveCrowdMonitoring = lazy(() => import('./pages/LiveCrowdMonitoring'));
+const AlertManagement = lazy(() => import('./pages/AlertManagement'));
+const PreventionRecommendations = lazy(() => import('./pages/PreventionRecommendations'));
+const WhatIfSimulator = lazy(() => import('./pages/WhatIfSimulator'));
+const EventReports = lazy(() => import('./pages/EventReports'));
+const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 
 const NAV_ITEMS: Array<{ id: PageId; label: string; stage: string; icon: any }> = [
   { id: 'overview', label: 'Overview Dashboard', stage: 'COMMAND', icon: LayoutDashboard },
@@ -177,7 +178,15 @@ export default function App() {
 
         {/* Main Content */}
         <main className="flex-1 p-4 lg:p-6 max-w-[1440px] w-full mx-auto overflow-x-hidden">
-          {renderPage()}
+          <Suspense
+            fallback={
+              <div className="rounded-xl border border-slate-800 bg-[#0d1925] p-8 text-center text-xs text-slate-400">
+                Loading module...
+              </div>
+            }
+          >
+            {renderPage()}
+          </Suspense>
         </main>
       </div>
     </div>
